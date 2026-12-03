@@ -1,17 +1,52 @@
 """NapCat 入站适配：把事件翻译成会话管道的消息，并做入站策略判定。
 
-依赖只有两个：
-    gateway  —— network.napcat.NapCatGateway，负责收发
-    pipeline —— SessionPipeline，同时持有 yuki / engine / history_manager /
-                group_active_state
-不再有模块级全局与 configure_runtime 注入式 setter。
+宿主机文件 IPC 与斜杠指令处理器已分别拆分至同目录 `host_ipc.py` 与 `commands.py`，
+本模块保留主监听循环并重导出所有原符号，确保现有调用与单测 100% 兼容。
 """
 import asyncio
 import time
 
 from config import cfg
 from core.session_pipeline import IncomingMessage
-from init import save_group_state
+from init import default_group_active
+from modules.QQNapcatListen.commands import (
+    AUTONOMOUS_COMMANDS,
+    _autonomous,
+    _extract_quoted_message_id,
+    _resolve_sft_logger,
+    _set_group_active,
+    handle_art_gacha_command,
+    handle_autonomous_command,
+    handle_emoji_like_event,
+    handle_force_close_command,
+    handle_group_switch,
+    handle_private_command,
+    handle_sft_quote_label,
+    handle_status_command,
+    switch_llm_route,
+)
+from modules.QQNapcatListen.host_ipc import (
+    MAX_RESTART_PER_HOUR,
+    NETFORCE_WAIT_SECONDS,
+    RESTART_NOTICE_MAX_AGE,
+    _NETFORCE_PENDING_DIR,
+    _NETFORCE_RESULT_FILE,
+    _RESTART_NOTICE_FILE,
+    _ROOT,
+    _STAGING_DIR,
+    _SUPERVISOR_STATE,
+    _format_netforce_reply,
+    _pop_restart_notice,
+    _read_netforce_result,
+    _recent_restart_count,
+    _refresh_flow,
+    _restart_flow,
+    _wait_netforce_result,
+    _write_netforce_request,
+    _write_restart_notice,
+    request_container_restart,
+    send_pending_restart_notice,
+)
 from modules.shot_memory import shot_live_buffer
 from network.napcat import mentions_self, smart_truncate
 from utils.logger import get_logger
@@ -31,18 +66,19 @@ async def start_background_tasks(gateway, pipeline, mode: str):
     from core.maid.maid_worker import maid_worker
     asyncio.create_task(maid_worker(engine, yuki, gateway, pipeline.history_manager))
 
-    # QZone 社交监控（默认关闭，见 configs/config.yaml 的 qzone_monitor.enabled）
-    # 网关的常驻 reader 已能独立完成请求-响应，监控侧不再需要自己迭代
-    # listen() 或关闭连接，打开此开关不会影响主监听。
+    asyncio.create_task(send_pending_restart_notice(gateway))
+
+    from core.maid.maid_resume import report_orphaned_results
+    asyncio.create_task(report_orphaned_results(engine, yuki, pipeline.history_manager))
+
     if cfg.qzone_monitor.enabled:
         try:
             from modules.qzone.monitor import ensure_monitor_started
-            asyncio.create_task(ensure_monitor_started(gateway, engine, getattr(engine, 'rag', None)))
+            asyncio.create_task(ensure_monitor_started(gateway, engine, getattr(engine, "rag", None)))
             logger.info("[NapCat] QZone 社交监控已启动")
         except Exception as e:
             logger.warning(f"[NapCat] QZone 监控启动失败: {e}")
 
-    # GitHub 仓库监控（默认关闭，见 configs/config.yaml 的 github_monitor.enabled）
     if cfg.github_monitor.enabled:
         try:
             from modules.github_monitor import ensure_monitor_started
@@ -92,53 +128,23 @@ def _build_group_message(group_id, raw_message, sender_name, user_id, message_id
     )
 
 
-def handle_group_switch(pipeline, gateway, group_id, gid_str, user_id, raw_msg):
-    """处理群聊开关指令，返回 True 表示已拦截。"""
-    msg_clean = raw_msg.strip()
-    if msg_clean not in {"/关闭", "/开启"}:
-        return False
-
-    if user_id != cfg.TARGET_QQ:
-        hint = "只有哥哥大人才能关掉我哦！" if msg_clean == "/关闭" else "只有哥哥大人才能唤醒我哦！"
-        asyncio.create_task(gateway.send(group_id, hint, mode="group"))
-        return True
-
-    opening = msg_clean == "/开启"
-    pipeline.group_active_state[gid_str] = opening
-    save_group_state(pipeline.group_active_state)
-    if opening:
-        asyncio.create_task(gateway.send(group_id, f"{cfg.ROBOT_NAME.title()} 重新上线", mode="group"))
-    else:
-        pipeline.yuki.message_buffer[gid_str] = []
-        task = pipeline.yuki.buffer_tasks.get(gid_str)
-        if task and not task.done():
-            task.cancel()
-        asyncio.create_task(
-            gateway.send(group_id, f"{cfg.ROBOT_NAME.title()} 已进入休眠模式，不打扰大家啦~", mode="group")
-        )
-    return True
-
-
 async def handle_poke_event(gateway, pipeline, data: dict, mode: str):
     """处理戳一戳事件：只把"戳 Yuki"记进管线，按普通消息入队（不插队）。"""
     if mode == "mixed":
         mode = "group"
     group_id = data.get("group_id")
-    poker_id = data.get("user_id")       # 戳人者
-    target_id = data.get("target_id")    # 被戳者
+    poker_id = data.get("user_id")
+    target_id = data.get("target_id")
 
-    # 只处理戳到 Yuki 的：其他人的互戳与机器人自己发出的戳都丢弃，
-    # 否则机器人回戳会回灌管线、再次触发对话
     if not target_id or int(target_id) != cfg.SELF_QQ:
         return
     if poker_id and int(poker_id) == cfg.SELF_QQ:
         return
 
     gid_str = str(group_id)
-    if not pipeline.group_active_state.get(gid_str, True):
+    if not pipeline.group_active_state.get(gid_str, default_group_active()):
         return
 
-    # 群聊白名单兜底：非白名单群直接丢弃
     if cfg.TARGET_GROUPS and group_id not in cfg.TARGET_GROUPS:
         return
 
@@ -149,13 +155,12 @@ async def handle_poke_event(gateway, pipeline, data: dict, mode: str):
 
     logger.info(f"[NapCat] 戳一戳事件: {poker_name}({poker_id}) 戳了戳 {cfg.ROBOT_NAME}({target_id}) (群:{gid_str})")
 
-    # 不调用快速唤醒：与普通群消息同一条路径，照常走防抖
     await pipeline.enqueue_message(
         gid_str,
         mode,
         message_obj=IncomingMessage(
             name=poker_name,
-            content=f'[{poker_name} 戳了戳 {cfg.ROBOT_NAME}]',
+            content=f"[{poker_name} 戳了戳 {cfg.ROBOT_NAME}]",
             raw_text="[戳一戳]",
             user_id=int(poker_id) if poker_id else None,
             is_bot=False,
@@ -175,7 +180,6 @@ async def napcat_listen(gateway, pipeline, mode: str = "mixed"):
     while True:
         try:
             async for data in gateway.listen():
-                # 心跳：只用来维护在线状态，挂起/恢复后台常驻任务
                 if data.get("post_type") == "meta_event" and data.get("meta_event_type") == "heartbeat":
                     is_online = (data.get("status") or {}).get("online", False)
                     if not is_online and engine.napcat_online:
@@ -189,11 +193,16 @@ async def napcat_listen(gateway, pipeline, mode: str = "mixed"):
                 if not engine.napcat_online:
                     continue
 
-                # 戳一戳（notice/notify/poke）
-                if (data.get("post_type") == "notice"
-                        and data.get("notice_type") == "notify"
-                        and data.get("sub_type") == "poke"):
+                if (
+                    data.get("post_type") == "notice"
+                    and data.get("notice_type") == "notify"
+                    and data.get("sub_type") == "poke"
+                ):
                     asyncio.create_task(handle_poke_event(gateway, pipeline, data, mode))
+                    continue
+
+                if data.get("post_type") == "notice" and data.get("notice_type") == "group_msg_emoji_like":
+                    handle_emoji_like_event(pipeline, data)
                     continue
 
                 if data.get("post_type") != "message":
@@ -204,16 +213,35 @@ async def napcat_listen(gateway, pipeline, mode: str = "mixed"):
                 user_id = data.get("user_id")
 
                 if msg_type == "private" and mode in {"private", "group", "mixed"}:
+                    if handle_private_command(gateway, pipeline, user_id, raw_msg):
+                        continue
+                    if handle_sft_quote_label(pipeline, user_id, user_id, raw_msg, data.get("message")):
+                        continue
+                    private_mode = "master_private" if cfg.is_master_qq(user_id) else "private"
+                    private_sender = data.get("sender", {})
+                    private_name = private_sender.get("nickname") or private_sender.get("card") or "私聊用户"
+                    if handle_art_gacha_command(
+                        pipeline,
+                        gateway,
+                        user_id,
+                        user_id,
+                        raw_msg,
+                        sender_name=private_name,
+                        message_id=data.get("message_id"),
+                        segments=data.get("message"),
+                        send_mode=private_mode,
+                    ):
+                        continue
                     await feed_message(
                         pipeline,
                         gateway,
                         user_id,
                         raw_msg,
-                        "master_private" if user_id == cfg.TARGET_QQ else "private",
+                        private_mode,
                         message_obj=_build_private_message(
                             user_id,
                             raw_msg,
-                            data.get("sender", {}),
+                            private_sender,
                             data.get("message_id"),
                             data.get("message"),
                         ),
@@ -225,14 +253,22 @@ async def napcat_listen(gateway, pipeline, mode: str = "mixed"):
 
                     if cfg.TARGET_GROUPS and group_id not in cfg.TARGET_GROUPS:
                         continue
+                    if handle_status_command(gateway, pipeline, group_id, gid_str, user_id, raw_msg):
+                        continue
+                    if handle_force_close_command(gateway, pipeline, group_id, gid_str, raw_msg):
+                        continue
+                    if handle_autonomous_command(pipeline, gateway, group_id, gid_str, user_id, raw_msg):
+                        continue
                     if handle_group_switch(pipeline, gateway, group_id, gid_str, user_id, raw_msg):
                         continue
-                    if not pipeline.group_active_state.get(gid_str, True):
+                    if handle_sft_quote_label(pipeline, group_id, user_id, raw_msg, data.get("message")):
+                        continue
+                    if not pipeline.group_active_state.get(gid_str, default_group_active()):
                         continue
 
                     sender_info = data.get("sender", {})
                     name = sender_info.get("card") or sender_info.get("nickname") or "路人"
-                    if name == cfg.MASTER_NAME and user_id != cfg.TARGET_QQ:
+                    if name == cfg.MASTER_NAME and not cfg.is_master_qq(user_id):
                         logger.warning(
                             f"[NapCat] 检测到疑似冒充消息，已替换发送者姓名。原始姓名: {name}, QQ: {user_id}"
                         )
@@ -248,6 +284,19 @@ async def napcat_listen(gateway, pipeline, mode: str = "mixed"):
                         message_id=data.get("message_id"),
                         is_bot=False,
                     )
+
+                    if handle_art_gacha_command(
+                        pipeline,
+                        gateway,
+                        group_id,
+                        user_id,
+                        raw_msg,
+                        sender_name=name,
+                        message_id=data.get("message_id"),
+                        segments=data.get("message"),
+                        send_mode="group",
+                    ):
+                        continue
 
                     await feed_message(
                         pipeline,
@@ -306,7 +355,6 @@ async def feed_message(
         suffix="...",
     )
 
-    # 上一次发的表情包被接梗 -> 记一次正向偏好
     if cid_str in yuki.last_sent_meme and not incoming_message.is_bot:
         feedback_words = ["哈", "草", "233", "笑", "蚌埠", "确实", "典", "好图", "偷了"]
         if any(word in incoming_message.raw_text for word in feedback_words):
@@ -330,15 +378,12 @@ async def feed_message(
         pipeline.history_manager.append_session_message(chat_id, "assistant", "(已发送帮助文档图片)")
         return
 
-    # 拦截 Bot 消息（白名单除外）
     if incoming_message.is_bot and (
         not incoming_message.user_id or incoming_message.user_id not in cfg.TARGET_WHITELIST
     ):
         return
 
-    # 被叫到（叫名字或被 @）就跳过防抖并强制回复：一个是关键词命中，
-    # 一个是结构化 at 段（必须比对机器人自己的 QQ）
-    called = (
+    called = not incoming_message.is_bot and (
         cfg.ROBOT_NAME.lower() in incoming_message.raw_text.lower()
         or mentions_self(incoming_message.segments, incoming_message.raw_text, cfg.SELF_QQ)
     )

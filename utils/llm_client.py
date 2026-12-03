@@ -6,13 +6,14 @@
 - 全局 aiohttp Session 复用
 - 平台参数适配（sanitize_payload）
 """
+import asyncio
 import time
 from typing import List, Dict, Any, Optional
 
 import aiohttp
 
 from config import cfg
-from utils.http_client import create_tcp_connector
+from utils.http_client import create_dns_resolver, create_tcp_connector
 from utils.logger import get_logger
 
 logger = get_logger("llm_client")
@@ -20,12 +21,30 @@ logger = get_logger("llm_client")
 # 全局 aiohttp Session（TCP 连接复用）
 _global_session: Optional[aiohttp.ClientSession] = None
 
-# 主备故障转移状态
+# 主备/多渠道故障转移状态（route_failures 记录各非末位节点的熔断时间戳）
 _fallback_state: Dict[str, Any] = {
     "is_degraded": False,
     "last_fail_time": 0,
     "recovery_seconds": 120.0,
+    "active_index": 0,
+    "active_provider": "主线",
+    "route_failures": {},
 }
+
+
+def reset_route_state() -> None:
+    """清空主备/多渠道熔断状态：QQ /切换 换线后重新判定，不沿用旧线路的降级结论。"""
+    _fallback_state["is_degraded"] = False
+    _fallback_state["last_fail_time"] = 0.0
+    _fallback_state["active_index"] = 0
+    _fallback_state["route_failures"] = {}
+
+
+def get_route_state() -> Dict[str, Any]:
+    """读取当前线路熔断状态（给 /查询 之类的状态面板用，只读快照）。"""
+    snap = dict(_fallback_state)
+    snap["route_failures"] = dict(_fallback_state.get("route_failures") or {})
+    return snap
 
 
 _GEMINI_UNSUPPORTED_PARAMS = (
@@ -52,12 +71,6 @@ def _sanitize_payload(
 ) -> Dict[str, Any]:
     """平台参数适配：清理/转换不兼容参数。"""
     model_lower = (model or "").lower()
-    # 仅对 OpenAI 推理模型（o1/o3）添加 reasoning_effort
-    if getattr(cfg, "DISABLE_THINKING", False) and "reasoning_effort" not in payload:
-        if model_lower.startswith("o1") or model_lower.startswith("o3"):
-            payload["reasoning_effort"] = "low"
-        elif _is_gemini_endpoint(model, base_url):
-            payload["reasoning_effort"] = "none"
     # DashScope 视觉模型不支持 response_format
     if model and "vl" in model_lower and "response_format" in payload:
         del payload["response_format"]
@@ -84,6 +97,7 @@ async def _get_global_session() -> aiohttp.ClientSession:
             limit=10,
             use_dns_cache=True,
             ttl_dns_cache=300,
+            resolver=create_dns_resolver(),
         )
         _global_session = aiohttp.ClientSession(
             connector=connector,
@@ -92,27 +106,39 @@ async def _get_global_session() -> aiohttp.ClientSession:
     return _global_session
 
 
-async def chat_completion_raw(
-    base_url: str,
-    api_key: str,
-    messages: List[Dict[str, Any]],
-    model: str,
-    timeout: float = 60.0,
-    **kwargs,
+# 连接阶段（DNS/建连/TLS 握手）的异常：这类失败换个新会话往往就能自愈
+_CONN_PHASE_ERRORS = (
+    asyncio.TimeoutError,
+    aiohttp.ClientConnectorError,
+    aiohttp.ClientOSError,
+    aiohttp.ServerDisconnectedError,
+)
+
+
+async def reset_global_session(reason: str = "") -> None:
+    """丢弃全局 Session（连带连接池与 DNS 缓存）并重建。
+
+    作用等同一次轻量进程重启：卡死的连接池、过期 IP、异常解析状态全部丢弃，
+    避免出现"只有重启 run.sh 才能恢复"的情况。
+    """
+    global _global_session
+    old, _global_session = _global_session, None
+    logger.warning(f"[LLM] 重建 HTTP 会话（{reason or '连接异常'}）")
+    if old is not None and not old.closed:
+        try:
+            await old.close()
+        except Exception:
+            pass
+
+
+async def _post_once(
+    session: aiohttp.ClientSession,
+    endpoint: str,
+    payload: Dict[str, Any],
+    headers: Dict[str, str],
+    timeout: float,
 ) -> Dict[str, Any]:
-    """发送 OpenAI 兼容格式请求，并返回原始 message，供工具调用流程使用。"""
-    session = await _get_global_session()
-
-    endpoint = f"{_normalize_url(base_url)}/chat/completions"
-
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
-    # 显式禁用 SSE 流式，避免部分 API 默认返回 text/event-stream
-    payload = {"model": model, "messages": messages, "stream": False, **kwargs}
-    payload = _sanitize_payload(model, payload, base_url=base_url)
-
+    """发一次请求；HTTP 错误按原样抛出，连接层错误交给调用方处理。"""
     client_timeout = aiohttp.ClientTimeout(total=timeout, connect=10)
     async with session.post(
         endpoint, json=payload, headers=headers, timeout=client_timeout
@@ -132,6 +158,39 @@ async def chat_completion_raw(
 
         err_info = await resp.text()
         raise Exception(f"HTTP {resp.status}: {err_info}")
+
+
+async def chat_completion_raw(
+    base_url: str,
+    api_key: str,
+    messages: List[Dict[str, Any]],
+    model: str,
+    timeout: float = 60.0,
+    **kwargs,
+) -> Dict[str, Any]:
+    """发送 OpenAI 兼容格式请求，并返回原始 message，供工具调用流程使用。
+
+    连接阶段失败时重建会话并立即重试一次，避免会话/连接池被卡死后只能重启进程。
+    """
+    endpoint = f"{_normalize_url(base_url)}/chat/completions"
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    # 显式禁用 SSE 流式，避免部分 API 默认返回 text/event-stream
+    payload = {"model": model, "messages": messages, "stream": False, **kwargs}
+    payload = _sanitize_payload(model, payload, base_url=base_url)
+
+    for attempt in range(2):
+        session = await _get_global_session()
+        try:
+            return await _post_once(session, endpoint, payload, headers, timeout)
+        except _CONN_PHASE_ERRORS as exc:
+            if attempt == 0:
+                await reset_global_session(f"{type(exc).__name__}: {exc}")
+                continue
+            raise
 
 
 async def chat_completion(
@@ -221,47 +280,96 @@ async def _request_with_failover(
     fallback_messages_factory,
     **kwargs,
 ) -> Optional[Dict[str, Any]]:
-    """执行一次主备故障转移请求，主备都失败返回 None。"""
+    """按 cfg.get_llm_routes() 队列顺序执行多 Provider 故障转移请求，全部失败返回 None。"""
     state = _fallback_state
+    now = time.time()
+    recovery = float(state.get("recovery_seconds", 120.0) or 120.0)
+    route_failures: Dict[int, float] = state.setdefault("route_failures", {})
 
-    if state["is_degraded"] and (
-        time.time() - state["last_fail_time"] > state["recovery_seconds"]
-    ):
-        state["is_degraded"] = False
-        logger.info("[LLM] 尝试恢复主线路")
+    # 兼容测试直接 monkeypatch _fallback_state["is_degraded"] = False
+    if not state.get("is_degraded"):
+        route_failures.clear()
+    elif 0 not in route_failures and state.get("last_fail_time"):
+        route_failures[0] = float(state["last_fail_time"])
 
-    if not state["is_degraded"]:
-        try:
-            return await chat_completion_raw(
+    get_routes = getattr(cfg, "get_llm_routes", None)
+    routes = get_routes() if callable(get_routes) else []
+    if not routes:
+        from core.config.schema import LLMProviderConfig
+
+        routes = [
+            LLMProviderConfig(
+                name="主线",
                 base_url=cfg.LLM_BASE_URL,
                 api_key=cfg.LLM_API_KEY,
-                messages=messages,
-                model=model or cfg.LLM_MODEL,
-                timeout=60.0,
-                **kwargs,
-            )
-        except Exception as e:
-            logger.warning(f"[LLM] 主线路失效: {e}，触发熔断并切换备用")
-            state["is_degraded"] = True
-            state["last_fail_time"] = time.time()
+                model=cfg.LLM_MODEL,
+                native_vision=cfg.LLM_NATIVE_VISION_ENABLED,
+                thinking_effort=cfg.THINKING_EFFORT,
+            ),
+            LLMProviderConfig(
+                name="备用",
+                base_url=cfg.BACKUP_BASE_URL,
+                api_key=cfg.BACKUP_API_KEY or cfg.LLM_API_KEY,
+                model=cfg.BACKUP_MODEL,
+                native_vision=cfg.BACKUP_NATIVE_VISION_ENABLED,
+                thinking_effort=cfg.THINKING_EFFORT,
+            ),
+        ]
 
-    try:
-        backup_key = cfg.BACKUP_API_KEY or cfg.LLM_API_KEY
-        backup_messages = messages
-        if fallback_messages_factory and not cfg.BACKUP_NATIVE_VISION_ENABLED:
-            backup_messages = await fallback_messages_factory()
-        # 备用线路始终使用自身模型名，不继承主线路的 model 参数
-        return await chat_completion_raw(
-            base_url=cfg.BACKUP_BASE_URL,
-            api_key=backup_key,
-            messages=backup_messages,
-            model=cfg.BACKUP_MODEL,
-            timeout=60.0,
-            **kwargs,
-        )
-    except Exception as e:
-        logger.error(f"[LLM] 备用线路也失效: {e}")
-        return None
+    last_idx = len(routes) - 1
+    degraded_messages = None
+
+    for idx, route in enumerate(routes):
+        is_terminal = idx == last_idx
+        if not is_terminal and idx in route_failures:
+            if now - route_failures[idx] > recovery:
+                route_failures.pop(idx, None)
+                if idx == 0:
+                    state["last_fail_time"] = 0.0
+                    state["is_degraded"] = bool(route_failures)
+                logger.info(f"[LLM] 尝试恢复线路 #{idx + 1}({route.name})")
+            else:
+                continue
+
+        req_kwargs = dict(kwargs)
+        effort = route.thinking_effort or cfg.THINKING_EFFORT
+        if effort and "reasoning_effort" not in req_kwargs:
+            req_kwargs["reasoning_effort"] = effort
+
+        req_messages = messages
+        if idx > 0 and fallback_messages_factory and not route.native_vision:
+            if degraded_messages is None:
+                degraded_messages = await fallback_messages_factory()
+            req_messages = degraded_messages
+
+        # 防止调用方把其他渠道（如 BACKUP_MODEL）的模型名错误透传到队首线路导致 400 误熔断
+        if idx == 0 and model and model != route.model and any(r.model == model for r in routes[1:]):
+            req_model = route.model
+        else:
+            req_model = (model or route.model) if idx == 0 else route.model
+        try:
+            res = await chat_completion_raw(
+                base_url=route.base_url,
+                api_key=route.api_key or cfg.LLM_API_KEY,
+                messages=req_messages,
+                model=req_model,
+                timeout=60.0,
+                **req_kwargs,
+            )
+            state["active_index"] = idx
+            state["active_provider"] = route.name
+            return res
+        except Exception as e:
+            if not is_terminal:
+                logger.warning(f"[LLM] 线路 #{idx + 1}({route.name}) 失效: {e}，触发熔断并顺延下一渠道")
+                route_failures[idx] = time.time()
+                state["is_degraded"] = True
+                if idx == 0:
+                    state["last_fail_time"] = route_failures[0]
+            else:
+                logger.error(f"[LLM] 末位兜底线路 #{idx + 1}({route.name}) 也失效: {e}")
+
+    return None
 
 
 async def llm_chat_raw(

@@ -1,17 +1,33 @@
-# core/engine_reply.py
+# core/engine/engine_reply.py
+import asyncio
+import copy
+import json
 import re
+import time
 from typing import Any, Callable, Optional
 
 from config import cfg
+from core.engine.turn import TurnState
+from core.engine.turn_hooks import (
+    FocusHook,
+    FocusTraceHook,
+    PruneHook,
+    SnapshotHook,
+    TurnHookChain,
+)
+from core.focus import ToolView, focus_manager
 from core.prompts import build_chat_context
 from core.reply_format import (
     clean_visible_reply,
     normalize_reply_markup,
     strip_layout_markup,
-    strip_meme_tags,
 )
-from core.toolchain import ToolCallManager, ToolContext, ToolRuntime
+from core.tool_markup import strip_tool_call_markup
+from core.tool_prune import ToolHistoryPruner
+from core.tool_step_runner import parse_tool_result_payload, resolve_tool_calls
+from core.toolchain import SKIP_REPLY_MARKER, ToolCallManager, ToolContext, ToolRuntime
 from modules.debug.context_snapshot import context_snapshot_store
+from modules.vision.prefetch import resolve_image
 from utils.llm_client import llm_chat, llm_chat_raw
 from utils.logger import get_logger
 
@@ -19,6 +35,9 @@ logger = get_logger("engine")
 
 # 已开始执行工具、但最终回复被清洗干净时的占位文案
 WORKING_NOTICE = "工作中......"
+
+# 提交过 art_draw 生图任务的那一条回复，末尾追加的画画工作指示
+ART_WORK_MARK = "🎨"
 
 
 class EngineReplyService:
@@ -38,12 +57,26 @@ class EngineReplyService:
         self.yuki = yuki
         self.history = history
         self.sender = sender
-        self.tool_registry_provider = tool_registry
-        self.tool_registry = tool_registry.get_registry() if hasattr(tool_registry, "get_registry") else tool_registry
+        self.tool_registry = tool_registry
         self.tool_manager = tool_manager
         self.get_process_callback = get_process_callback
         self.get_image_store = get_image_store
         self.get_meme_processor = get_meme_processor
+        self.pruner = ToolHistoryPruner(
+            history,
+            idle_turns=int(getattr(getattr(cfg, "tools", None), "prune_idle_turns", 2) or 2),
+        )
+        self.focus_hook = FocusHook(lambda: self.history)
+        self.prune_hook = PruneHook(lambda: self.pruner)
+        self.trace_hook = FocusTraceHook()
+        self.snapshot_hook = SnapshotHook()
+        self.hooks = TurnHookChain([
+            self.focus_hook,
+            self.prune_hook,
+            self.trace_hook,
+            self.snapshot_hook,
+        ])
+        self._last_sft_capture: dict[str, dict[str, Any]] = {}
 
     @staticmethod
     def clean_visible_reply(content):
@@ -52,30 +85,39 @@ class EngineReplyService:
 
     @staticmethod
     def finalize_answer(raw_content, tools_executed=False):
-        """收敛最终回复，返回 (写回历史的文本, 实际发送的文本)。
-
-        清洗只作用于可见文本；写回历史保留归一化后的原始标记（含 `<layout>` 盘算），
-        避免丢掉模型的内心戏。若清洗后已无可见内容，但本轮确实执行过工具，说明
-        「操作已经开始、只是回复被清洗干净」，此时用「工作中......」占位而不是让
-        发送阶段误报空字符。
-        """
+        """收敛最终回复，返回 (写回历史的文本, 实际发送的文本)。"""
         visible = clean_visible_reply(raw_content)
         if not visible.strip() and tools_executed:
             logger.info("[ToolChain] 回复被清洗为空但本轮已执行工具，发送工作中占位")
             visible = WORKING_NOTICE
         return normalize_reply_markup(raw_content), visible
 
+    @staticmethod
+    def _with_art_mark(text: str) -> str:
+        """在回复末尾补一个 🎨，已有则不再重复追加。"""
+        stripped = (text or "").rstrip()
+        if not stripped or stripped.endswith(ART_WORK_MARK):
+            return stripped
+        return f"{stripped}{ART_WORK_MARK}"
+
+    def _apply_art_mark(self, st: TurnState, answer: tuple[str, str]) -> tuple[str, str]:
+        if not st.art_draw_submitted:
+            return answer
+        raw_answer, visible_answer = answer
+        if visible_answer == SKIP_REPLY_MARKER:
+            return answer
+        return raw_answer, self._with_art_mark(visible_answer)
+
     async def _resolve_pending_image(self, meme_processor, img):
-        """工具调用期间新增图片，按与主管线一致的开关处理。"""
+        """工具调用期间新增图片，按与主管线一致的开关处理，并复用预取结果。"""
         url, is_meme = img["url"], img["is_meme"]
-        if cfg.LLM_NATIVE_VISION_ENABLED and not is_meme and self.get_image_store():
-            result = await meme_processor.register_from_url(url)
-            if result.get("attachment"):
-                return f"[图片]{self._idx_tag(result.get('index'))}", result["attachment"]
-        result = await meme_processor.understand_from_url(url, is_meme=is_meme)
+        result = await resolve_image(meme_processor, url, is_meme)
+        idx_tag = self._idx_tag(result.get("index"))
+        if result.get("native"):
+            return f"[图片]{idx_tag}", result.get("attachment")
         desc = result.get("description") or "未知图片/表情"
         kind = "表情" if is_meme else "图片"
-        return f"[{kind}:{desc}]{self._idx_tag(result.get('index'))}", None
+        return f"[{kind}:{desc}]{idx_tag}", None
 
     @staticmethod
     def _idx_tag(index):
@@ -105,6 +147,12 @@ class EngineReplyService:
                         attachments.append(attachment)
 
         logger.info(f"[ToolChain] {chat_id} 合并工具调用期间新增消息: {pending_text}")
+        for domain in focus_manager.domains():
+            if domain.on_incoming is not None:
+                try:
+                    domain.on_incoming(str(chat_id), pending_text)
+                except Exception:
+                    pass
         self.history.append_session_message(
             chat_id,
             "user",
@@ -126,24 +174,14 @@ class EngineReplyService:
         )
         tool_messages.append(rendered)
 
-    async def send_tool_thought(self, chat_id, mode, content, sent_thoughts, tool_names=None):
-        """实时发送工具链中模型产生的阶段性文本。"""
+    def capture_tool_thought(self, chat_id, content, sent_thoughts, tool_names=None):
+        """收取工具链中模型产生的阶段性文本——只进历史，不再发到群里。"""
         clean_content = self.clean_visible_reply(content)
         if not clean_content or clean_content in sent_thoughts:
             return ""
 
-        display_content = strip_meme_tags(clean_content).strip()
-        if tool_names and "delegate_to_maid" in tool_names:
-            display_content = clean_content + " | (๑•̀ㅂ•́)و💻"
-        if display_content:
-            if mode in {"desktop_pet", "browser_interaction"}:
-                from modules.LiveYukiL2D.server import broadcast
-                await broadcast({"type": "say", "text": display_content})
-            else:
-                send_mode = "private" if mode == "master_private" else mode
-                await self.sender.send(chat_id, display_content, mode=send_mode)
         sent_thoughts.add(clean_content)
-        logger.info(f"[ToolChain] 实时发送阶段性文本 chat_id={chat_id}: {clean_content}")
+        logger.info(f"[ToolChain] 工具轮文本已静默 chat_id={chat_id}: {clean_content}")
         return clean_content
 
     async def _render_message(self, message, native_vision, image_budget):
@@ -216,8 +254,85 @@ class EngineReplyService:
             if block.get("type") == "image_url"
         )
 
-    async def chat_with_tools(self, chat_id, combined_text, session, mode, messages, message_objs=None):
-        """执行支持多轮工具调用的 LLM 对话。"""
+    @staticmethod
+    def _tool_payload(tool_message) -> dict:
+        """解析工具消息里的标准 JSON 载荷（失败返回空字典）。"""
+        return parse_tool_result_payload(tool_message)
+
+    def _is_art_draw_submit(self, tool_message: dict) -> bool:
+        """判断这条工具结果是否是成功提交的 art_draw 生图任务。"""
+        if not isinstance(tool_message, dict):
+            return False
+        if (tool_message.get("name") or "") != "art_draw":
+            return False
+        data = self._tool_payload(tool_message).get("data")
+        return isinstance(data, dict) and data.get("art_job") == "queued"
+
+    @staticmethod
+    def _is_tool_screenshot_msg(msg: dict) -> bool:
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            return False
+        content = msg.get("content")
+        if isinstance(content, str) and content.startswith("【工具截图】"):
+            return True
+        if isinstance(content, list) and any(
+            isinstance(b, dict) and str(b.get("text") or "").startswith("【工具截图】")
+            for b in content
+        ):
+            return True
+        return False
+
+    async def _attach_tool_screenshots(self, tool_result_messages, tool_messages):
+        """把工具产生的截图渲染成多模态图像块塞进本轮上下文。"""
+        if not cfg.LLM_NATIVE_VISION_ENABLED:
+            return
+        attachments = []
+        for tool_message in tool_result_messages:
+            data = self._tool_payload(tool_message).get("data")
+            shot = data.get("screenshot") if isinstance(data, dict) else None
+            if isinstance(shot, dict) and shot.get("index"):
+                attachments.append(shot)
+        if not attachments:
+            return
+
+        # 移除上一步旧的【工具截图】，始终只保留最新一步画面，防止多轮操作耗尽图片配额
+        tool_messages[:] = [m for m in tool_messages if not self._is_tool_screenshot_msg(m)]
+
+        budget = max(1, cfg.model.native_vision_max_images - self._used_image_slots(tool_messages))
+        for shot in attachments[-max(1, cfg.model.native_vision_max_images):]:
+            if budget <= 0:
+                break
+            message = {
+                "role": "user",
+                "content": f"【工具截图】[img:{shot.get('index')}]",
+                "image_attachments": [shot],
+            }
+            rendered, budget = await self._render_message(
+                message, cfg.LLM_NATIVE_VISION_ENABLED, budget
+            )
+            tool_messages.append(rendered)
+
+    def _after_turn(self, chat_id, tools_executed: bool, used_domains: set[str] | None = None) -> None:
+        """保留向后兼容的单轮收尾方法。"""
+        try:
+            focus_manager.after_turn(chat_id, used_domains or set(), history=self.history)
+        except Exception as exc:
+            logger.warning(f"[Focus] 轮次闲置检查失败: {exc}")
+        try:
+            self.pruner.after_turn(chat_id, tools_executed)
+        except Exception as exc:
+            logger.warning(f"[ToolPrune] 折叠失败: {exc}")
+
+    @staticmethod
+    def _resolve_active_tools(active_registry, view: ToolView) -> list:
+        try:
+            return active_registry.get_tools(view=view)
+        except TypeError:
+            return active_registry.get_tools()
+
+    async def _begin_turn(
+        self, chat_id, combined_text, session, mode, messages, message_objs=None
+    ) -> TurnState:
         context = ToolContext(
             chat_id=str(chat_id),
             mode=mode,
@@ -234,110 +349,260 @@ class EngineReplyService:
                 "message_objs": message_objs or [],
             },
         )
-        active_registry = (
-            self.tool_registry_provider.get_registry(mode)
-            if hasattr(self.tool_registry_provider, "get_registry")
-            else self.tool_registry
-        )
+        active_registry = self.tool_registry
         active_tool_manager = ToolCallManager(active_registry, max_rounds=self.tool_manager.max_rounds)
-        self.tool_manager.start_session(str(chat_id), combined_text)
+        valid_tool_names = (
+            set(active_registry.list_functions())
+            if hasattr(active_registry, "list_functions")
+            else set()
+        ) or None
 
         async def build_backup_messages():
-            """备用线路不支持视觉时，按需把图片附件转写为文本。"""
             return await self._prepare_model_messages(messages, native_vision=False)
 
-        native_vision_enabled = cfg.LLM_NATIVE_VISION_ENABLED
-        tool_messages = await self._prepare_model_messages(messages, native_vision=native_vision_enabled)
-        fallback_factory = None
-        if native_vision_enabled and not cfg.BACKUP_NATIVE_VISION_ENABLED:
-            fallback_factory = build_backup_messages
-        sent_thoughts = set()
-        tools_executed = False
+        native_vision = cfg.LLM_NATIVE_VISION_ENABLED
+        tool_messages = await self._prepare_model_messages(messages, native_vision=native_vision)
+        fallback_factory = (
+            build_backup_messages
+            if native_vision and not cfg.BACKUP_NATIVE_VISION_ENABLED
+            else None
+        )
+        debug_snap_id = getattr(self, "_debug_snapshot_by_chat", {}).get(str(chat_id))
+        return TurnState(
+            chat_id=str(chat_id),
+            mode=mode,
+            context=context,
+            tool_messages=tool_messages,
+            active_registry=active_registry,
+            active_tool_manager=active_tool_manager,
+            valid_tool_names=valid_tool_names,
+            fallback_factory=fallback_factory,
+            max_rounds=active_tool_manager.max_rounds,
+            base_max_rounds=active_tool_manager.max_rounds,
+            debug_snap_id=debug_snap_id,
+        )
 
-        try:
-            for _ in range(active_tool_manager.max_rounds):
-                response_message = await llm_chat_raw(
-                    messages=tool_messages,
-                    model=cfg.LLM_MODEL,
-                    temperature=0.9,
-                    top_p=0.8,
-                    frequency_penalty=0.3,
-                    presence_penalty=0.2,
-                    max_tokens=1024,
-                    tools=active_registry.get_tools(),
-                    tool_choice="auto",
-                    fallback_messages_factory=fallback_factory,
-                )
-                tool_calls = response_message.get("tool_calls") or []
-                if tool_calls:
-                    tools_executed = True
-                    tool_names = [
-                        call.get("function", {}).get("name", "")
-                        for call in tool_calls
-                    ]
-                    logger.info(f"[ToolChain] 模型请求工具调用 chat_id={chat_id} tools={tool_names}")
+    async def _call_llm(self, st: TurnState, view: ToolView) -> tuple[dict, int]:
+        t0 = time.monotonic()
+        msg = await llm_chat_raw(
+            messages=st.tool_messages,
+            model=cfg.LLM_MODEL,
+            temperature=0.9,
+            top_p=0.8,
+            frequency_penalty=0.3,
+            presence_penalty=0.2,
+            max_tokens=1024,
+            tools=self._resolve_active_tools(st.active_registry, view),
+            tool_choice="auto",
+            fallback_messages_factory=st.fallback_factory,
+        )
+        return msg, int((time.monotonic() - t0) * 1000)
 
-                    sent_content = await self.send_tool_thought(
-                        chat_id,
-                        mode,
-                        response_message.get("content"),
-                        sent_thoughts,
-                        tool_names,
-                    )
-                    if sent_content:
-                        self.history.append_session_message(
-                            chat_id,
-                            "assistant",
-                            sent_content,
-                            is_tool_thought=True,
-                            sent_realtime=True,
-                            save_immediately=False,
-                            return_snapshot=False,
-                        )
-                else:
-                    if response_message.get("_finish_reason") == "content_filter":
-                        logger.warning(f"[ToolChain] {chat_id} 回复被内容安全过滤")
-                        return "Filtered", "Filtered"
-                    # 写回历史保留归一化标记；可见文本为空且已执行过工具时用工作中占位
-                    return self.finalize_answer(
-                        response_message.get("content"), tools_executed
-                    )
+    @staticmethod
+    def _extract_calls(st: TurnState, msg: dict) -> list[dict]:
+        return resolve_tool_calls(
+            msg,
+            st.valid_tool_names,
+            log_prefix="[ToolChain]",
+            chat_id=st.chat_id,
+        )
 
-                tool_messages.append(response_message)
-                tool_result_messages = await active_tool_manager.execute_tool_calls(tool_calls, context)
-                for tool_result_message in tool_result_messages:
-                    self.history.append_session_message(
-                        chat_id,
-                        "tool",
-                        tool_result_message.get("content"),
-                        name=tool_result_message.get("name"),
-                        tool_call_id=tool_result_message.get("tool_call_id"),
-                        save_immediately=False,
-                        return_snapshot=False,
-                    )
-                    if mode == "browser_interaction":
-                        await self.yuki.mode_manager.record_step(
-                            f"调用工具 {tool_result_message.get('name')}"
-                        )
-                tool_messages.extend(tool_result_messages)
-                remaining_budget = max(
-                    0,
-                    cfg.model.native_vision_max_images - self._used_image_slots(tool_messages),
-                )
-                await self.merge_pending_messages(chat_id, tool_messages, image_budget=remaining_budget)
+    def _finalize_turn(self, st: TurnState, msg: dict, llm_ms: int) -> tuple[str, str]:
+        if msg.get("_finish_reason") == "content_filter":
+            logger.warning(f"[ToolChain] {st.chat_id} 回复被内容安全过滤")
+            st.outcome = "filtered"
+            return "Filtered", "Filtered"
+        raw_ans, clean_ans = self._apply_art_mark(st, self.finalize_answer(
+            strip_tool_call_markup(msg.get("content")),
+            st.tools_executed,
+        ))
+        st.tool_trace.append({
+            "round": st.round_idx,
+            "llm_ms": llm_ms,
+            "thought": (msg.get("content") or "")[:240],
+            "calls": [],
+        })
+        st.outcome = "reply"
+        return raw_ans, clean_ans
 
-            fallback_raw = await llm_chat(
-                messages=tool_messages,
-                model=cfg.LLM_MODEL,
-                temperature=0.8,
-                top_p=0.8,
-                max_tokens=1024,
-                fallback_messages_factory=fallback_factory,
+    async def _emit_thought(self, st: TurnState, msg: dict, calls: list[dict]) -> None:
+        st.tools_executed = True
+        tool_names = [(c.get("function") or {}).get("name") or "" for c in calls]
+        for tn in tool_names:
+            if tn:
+                st.tools_used.append(tn)
+        logger.info(f"[ToolChain] 模型请求工具调用 chat_id={st.chat_id} tools={tool_names}")
+
+        st.pending_thought = ""
+        if "skip" not in tool_names:
+            st.pending_thought = self.capture_tool_thought(
+                st.chat_id,
+                msg.get("content"),
+                st.sent_thoughts,
+                tool_names,
             )
-            return self.finalize_answer(fallback_raw, tools_executed)
+
+    async def _execute_batch(
+        self, st: TurnState, msg: dict, calls: list[dict], llm_ms: int
+    ) -> list[dict]:
+        # P3 保持原写入时机：若未开写入闸门，在工具执行前先写入阶段性文本
+        if st.pending_thought and not self.focus_hook.gate_exited_writes:
+            decision = self.hooks.classify_persist(
+                st, {"role": "assistant", "content": st.pending_thought, "is_tool_thought": True}
+            )
+            if decision.action != "drop":
+                extra = {"focus_work": decision.focus_work} if decision.focus_work else {}
+                self.history.append_session_message(
+                    st.chat_id,
+                    "assistant",
+                    st.pending_thought,
+                    is_tool_thought=True,
+                    sent_realtime=False,
+                    save_immediately=False,
+                    return_snapshot=False,
+                    **extra,
+                )
+            st.pending_thought = ""
+
+        st.tool_messages.append(msg)
+        t_exec0 = time.monotonic()
+        results = await st.active_tool_manager.execute_tool_calls(
+            calls,
+            st.context,
+            finish_reason=msg.get("_finish_reason") or "",
+        )
+        exec_ms = int((time.monotonic() - t_exec0) * 1000)
+        if any(self._is_art_draw_submit(r) for r in results):
+            st.art_draw_submitted = True
+        st.tool_trace.append({
+            "round": st.round_idx,
+            "llm_ms": llm_ms,
+            "exec_ms": exec_ms,
+            "thought": (msg.get("content") or "")[:240],
+            "calls": [
+                {
+                    "name": (c.get("function") or {}).get("name") or "",
+                    "args": str((c.get("function") or {}).get("arguments") or "")[:200],
+                }
+                for c in calls
+            ],
+        })
+        return results
+
+    def _commit_batch(self, st: TurnState, msg: dict, results: list[dict]) -> None:
+        self.focus_hook.collect_batch_exits(st)
+        if st.pending_thought:
+            decision = self.hooks.classify_persist(
+                st, {"role": "assistant", "content": st.pending_thought, "is_tool_thought": True}
+            )
+            if decision.action != "drop":
+                extra = {"focus_work": decision.focus_work} if decision.focus_work else {}
+                self.history.append_session_message(
+                    st.chat_id,
+                    "assistant",
+                    st.pending_thought,
+                    is_tool_thought=True,
+                    sent_realtime=False,
+                    save_immediately=False,
+                    return_snapshot=False,
+                    **extra,
+                )
+            st.pending_thought = ""
+
+        for tool_result_message in results:
+            tool_name = tool_result_message.get("name")
+            spec = st.active_registry.get_spec(tool_name)
+            if spec is not None and not spec.persist_result:
+                continue
+            payload_data = self._tool_payload(tool_result_message).get("data")
+            if isinstance(payload_data, dict) and payload_data.get("no_persist"):
+                continue
+            decision = self.hooks.classify_persist(st, tool_result_message)
+            if decision.action == "drop":
+                continue
+            extra = {"focus_work": decision.focus_work} if decision.focus_work else {}
+            self.history.append_session_message(
+                st.chat_id,
+                "tool",
+                tool_result_message.get("content"),
+                name=tool_name,
+                tool_call_id=tool_result_message.get("tool_call_id"),
+                save_immediately=False,
+                return_snapshot=False,
+                **extra,
+            )
+        st.tool_messages.extend(results)
+
+    async def _finish_batch(self, st: TurnState, results: list[dict]) -> None:
+        await self._attach_tool_screenshots(results, st.tool_messages)
+        self.hooks.after_batch(st, results)
+        remaining_budget = max(
+            0,
+            cfg.model.native_vision_max_images - self._used_image_slots(st.tool_messages),
+        )
+        await self.merge_pending_messages(st.chat_id, st.tool_messages, image_budget=remaining_budget)
+
+    async def _close_exhausted(self, st: TurnState) -> tuple[str, str]:
+        logger.warning(f"[ToolChain] {st.chat_id} 工具调用轮次用尽，转为纯文本收尾")
+        closing_messages = st.tool_messages + [{
+            "role": "user",
+            "content": "（本轮工具调用次数已用尽，请直接用文字回复用户，不要再输出任何工具调用、"
+                       "参数 JSON 或类似标记。）",
+        }]
+        fallback_raw = await llm_chat(
+            messages=closing_messages,
+            model=cfg.LLM_MODEL,
+            temperature=0.8,
+            top_p=0.8,
+            max_tokens=1024,
+            fallback_messages_factory=st.fallback_factory,
+        )
+        st.outcome = "exhausted"
+        return self._apply_art_mark(st, self.finalize_answer(fallback_raw, st.tools_executed))
+
+    async def chat_with_tools(self, chat_id, combined_text, session, mode, messages, message_objs=None):
+        """执行支持多轮工具调用的 LLM 对话。"""
+        st = await self._begin_turn(chat_id, combined_text, session, mode, messages, message_objs)
+        initial_count = len(st.tool_messages)
+        self.hooks.on_turn_start(st)
+        try:
+            while st.round_idx < st.max_rounds:
+                st.round_idx += 1
+                self.hooks.before_llm(st)
+                view = ToolView.resolve(
+                    st.active_registry, focus_manager, st.chat_id, st.exited_this_turn
+                )
+                msg, llm_ms = await self._call_llm(st, view)
+                calls = self._extract_calls(st, msg)
+                if not calls:
+                    st.final = self._finalize_turn(st, msg, llm_ms)
+                    return st.final
+                self.hooks.on_model_call(st, msg, calls)
+                await self._emit_thought(st, msg, calls)
+                results = await self._execute_batch(st, msg, calls, llm_ms)
+                if st.context.metadata.get("skip_reply"):
+                    logger.info(f"[ToolChain] {st.chat_id} 本轮选择 skip，保持安静")
+                    st.outcome = "skip"
+                    st.final = (SKIP_REPLY_MARKER, SKIP_REPLY_MARKER)
+                    return st.final
+                self._commit_batch(st, msg, results)
+                await self._finish_batch(st, results)
+            st.final = await self._close_exhausted(st)
+            return st.final
         finally:
-            active_tool_manager.finish_session(str(chat_id))
-            self.tool_manager.finish_session(str(chat_id))
+            self.hooks.on_turn_end(st)
+            self._last_sft_capture[st.chat_id] = {
+                "input_messages": copy.deepcopy(st.tool_messages[:initial_count]),
+                "turn_messages": copy.deepcopy(st.tool_messages[initial_count:]),
+                "tools_used": list(st.tools_used),
+                "tool_trace": copy.deepcopy(st.tool_trace),
+                "outcome": st.outcome,
+                "llm_rounds": st.round_idx,
+            }
+
+    def pop_sft_capture(self, chat_id: str) -> Optional[dict[str, Any]]:
+        """取出并消费最近一次对话轮次的 SFT 采集快照。"""
+        return self._last_sft_capture.pop(str(chat_id), None)
 
     async def api_reply(self, chat_id: str, combined_text: str, session: list, mode,
                         relevant_diaries: list[Any],
@@ -355,16 +620,13 @@ class EngineReplyService:
         )
         if debug_snapshot_id:
             try:
+                view = ToolView.resolve(self.tool_registry, focus_manager, chat_id)
                 context_snapshot_store.update(
                     debug_snapshot_id,
                     built_messages=combined_api_message,
                     tool_context={
                         "tools_enabled": True,
-                        "tool_count": len(
-                            self.tool_registry_provider.get_tools(mode)
-                            if hasattr(self.tool_registry_provider, "get_tools")
-                            else self.tool_registry.get_tools()
-                        ),
+                        "tool_count": len(view.visible),
                         "mode": mode,
                         "max_rounds": self.tool_manager.max_rounds,
                     },
@@ -372,6 +634,9 @@ class EngineReplyService:
             except Exception as exc:
                 logger.debug(f"[ContextDebug] 记录 LLM messages 失败: {exc}")
 
+        if not hasattr(self, "_debug_snapshot_by_chat"):
+            self._debug_snapshot_by_chat = {}
+        self._debug_snapshot_by_chat[str(chat_id)] = debug_snapshot_id
         logger.info(f"[Engine] {cfg.ROBOT_NAME.title()} 正在打字...")
         try:
             yuki_answer_raw, yuki_answer = await self.chat_with_tools(
@@ -387,4 +652,14 @@ class EngineReplyService:
             return yuki_answer_raw, yuki_answer, ""
         except Exception as e:
             logger.error(f"[Engine] LLM 调用失败: {e}")
+            self._last_sft_capture[str(chat_id)] = {
+                "input_messages": copy.deepcopy(combined_api_message),
+                "turn_messages": [],
+                "tools_used": [],
+                "tool_trace": [],
+                "outcome": "error",
+                "llm_rounds": 0,
+            }
             return "暂时连接不上网络", "暂时连接不上网络", ""
+        finally:
+            self._debug_snapshot_by_chat.pop(str(chat_id), None)

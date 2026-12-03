@@ -1,6 +1,7 @@
 # main.py
 # by: Eganchiyu
 import asyncio
+import json
 import os
 import sys
 import time
@@ -10,10 +11,11 @@ from core.brain import YukiState
 from core.engine.engine import YukiEngine
 from core.history_manager import HistoryManager
 from core.prompts import sync_system_prompts
-from core.session_pipeline import SessionPipeline
-from init import load_group_state
+from core.modes import ModeAwarePipeline, router as mode_router
+from modules.autonomous import init_data_dir
+from modules.autonomous.coordinator import AutonomousCoordinator
+from init import ensure_group_state, load_group_state
 from modules.QQNapcatListen.listen_main import napcat_listen
-from core.tools.tools_status import start_monitor_service, stop_monitor_service
 from modules.vision.processor import MemeProcessor
 from network.napcat import NapCatGateway
 from utils.logger import get_logger, setup_logging
@@ -21,8 +23,9 @@ from utils.logger import get_logger, setup_logging
 setup_logging(debug=cfg.DEBUG)
 logger = get_logger("main")
 
-group_active_state = load_group_state()
+group_active_state = None  # 启动时由 ensure_group_state() 全量补齐（缺省=休眠）
 session_pipeline = None
+runtime_components = None
 
 
 # ==================== 初始化函数 ====================
@@ -50,7 +53,7 @@ def initialize_components():
 
     logger.info("[System] 开始初始化表情包系统...")
     from modules.stickers.manager import StickerManager
-    sticker_manager = StickerManager()
+    sticker_manager = StickerManager(vl_processor=meme_processor)
 
     engine = YukiEngine(memory_rag, history_manager, yuki, sender)
     engine.sticker_manager = sticker_manager
@@ -88,6 +91,40 @@ def warmup_groups(yuki, history_manager):
     logger.debug(f"已预载 {len(yuki.last_message_time)} 个群组到巡检名单")
 
 
+def is_dry_run() -> bool:
+    """试启动模式：只做初始化自检，不接管 NapCat，由 supervisor 看退出码判定。"""
+    return os.getenv("YUKI_DRY_RUN", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def start_health_probe(components):
+    """启动 /health 探针并置就绪，供宿主 supervisor 判定「新代码真的活了」。"""
+    from utils.health_server import set_probe, set_ready, start_health_server
+
+    engine = components["engine"]
+    yuki = components["yuki"]
+
+    def _probe():
+        queue = getattr(yuki, "maid_task_queue", None)
+        try:
+            queued = queue.qsize() if queue is not None else 0
+        except Exception:
+            queued = 0
+        sender = getattr(engine, "sender", None)
+        return {
+            # 用 WS 真实状态，而不是 engine.napcat_online（那是乐观默认值 True）
+            "napcat_online": bool(getattr(sender, "connected", False)),
+            "maid_queued": queued,
+            "maid_running": len(getattr(yuki, "maid_current_tasks", {}) or {}),
+        }
+
+    set_probe(_probe)
+    if not start_health_server():
+        logger.warning("[Health] 探针启动失败，supervisor 只能退回看日志判定存活")
+        return
+    set_ready(True, mode="dry_run" if is_dry_run() else "serve")
+    logger.info(f"[Health] 探针就绪: /health (port={os.getenv('YUKI_HEALTH_PORT', '8778')})")
+
+
 def start_context_debug_webui_if_enabled():
     """按环境变量在主进程内启动 Context Debug WebUI。"""
     import os
@@ -104,52 +141,51 @@ def start_context_debug_webui_if_enabled():
         logger.error(f"[ContextDebug] WebUI 启动失败: {exc}")
 
 
-def start_desktop_pet_if_enabled(pipeline, pipeline_loop):
-    """启动 Live2D 桌宠窗口，并把输入接入主会话管线。
+async def _send_restart_notice(payload, target_components: dict | None = None) -> tuple:
+    """容器内收到「即将重启」通知：私聊告诉主人一声。
 
-    默认关闭。开启方式二选一：
-    - 环境变量 YUKI_DESKTOP_PET=1（优先级最高，可临时开关）
-    - modules/LiveYukiL2D/config.json 里把 desktopPet.enabled 改成 true
+    为什么由容器自己发：supervisor 在宿主机，手里只有 HTTP 探针端口，
+    没有 NapCat 的 WS 连接。借 Yuki 自己的连接发，消息才能落到达。
 
-    任一处显式关闭都不会拉起 Electron 窗口。本函数会阻塞数秒（起 HTTP 服务 +
-    拉起 Electron），调用方应放到线程里执行。
+    目标固定是主人私聊（2026-11-16 改）：旧逻辑走「活跃小女仆会话 → 最近一次
+    委托的群」的回落链，重启提示会莫名其妙跑到某个群（案例：1034986009）。
+    重启只有主人能做，通知也只该去找主人。
     """
-    import os
-
-    flag = os.getenv("YUKI_DESKTOP_PET", "").strip().lower()
-    if flag in {"0", "false", "no", "off"}:
-        logger.info("[DesktopPet] 已通过 YUKI_DESKTOP_PET 关闭")
-        return
-
-    explicit_on = flag in {"1", "true", "yes", "on"}
-
+    text = str(payload.get("text") or "⚙️ Yuki 进程重启中，稍等十几秒…")
+    comps = target_components if target_components is not None else (runtime_components or {})
+    sender = getattr(comps.get("engine"), "sender", None) or getattr(session_pipeline, "sender", None)
+    if sender is None:
+        return False, "sender 不可用"
+    master = str(getattr(cfg.target, "qq", "") or "").strip()
+    if not master:
+        return False, "未配置主人 QQ（target.qq）"
     try:
-        from modules.LiveYukiL2D import desktop as desktop_pet
-
-        if not explicit_on and not desktop_pet.config_enabled():
-            logger.info(
-                "[DesktopPet] 桌宠默认关闭，跳过启动"
-                "（开启：设置 YUKI_DESKTOP_PET=1，或把 "
-                "modules/LiveYukiL2D/config.json 的 desktopPet.enabled 改为 true）"
-            )
-            return
-
-        proc = desktop_pet.main(session_pipeline=pipeline, pipeline_loop=pipeline_loop)
-        if proc is None:
-            logger.error("[DesktopPet] Electron 窗口未能启动，详见上方日志；主程序继续运行")
-        else:
-            logger.info(f"[DesktopPet] Live2D 桌宠已启动 (pid={proc.pid})")
-    except Exception as exc:
-        logger.error(f"[DesktopPet] 启动失败: {exc}")
+        await sender.send(master, text, mode="private")
+    except Exception as e:
+        logger.warning(f"[System] 重启通知发送失败 master={master}: {e}")
+        return False, f"私聊主人失败: {e}"
+    return True, f"已私聊通知主人 {master}"
 
 
-async def run_runtime() -> None:
-    try:
-        # 桌宠启动包含起 aiohttp 服务（最长等 3 秒）和拉起 Electron，
-        # 放到线程里跑，避免阻塞消息管线的事件循环。
-        await asyncio.to_thread(
-            start_desktop_pet_if_enabled, session_pipeline, asyncio.get_running_loop()
+def _install_restart_notifier(target_components: dict | None = None) -> None:
+    """把 /notify 的 HTTP 线程回调接到当前事件循环上。"""
+    from utils.health_server import set_notifier
+
+    loop = asyncio.get_running_loop()
+
+    def _notifier(payload):
+        future = asyncio.run_coroutine_threadsafe(
+            _send_restart_notice(payload, target_components), loop
         )
+        return future.result(timeout=6)   # 让 supervisor 等到消息真的发出去
+
+    set_notifier(_notifier)
+    logger.info("[System] 重启通知端点已就绪：POST /notify")
+
+
+async def run_runtime(target_components: dict | None = None) -> None:
+    try:
+        _install_restart_notifier(target_components)
         await napcat_listen(session_pipeline.sender, session_pipeline, "mixed")
     finally:
         from utils.llm_client import close_global_session
@@ -192,10 +228,10 @@ def _do_cleanup():
         return
     _cleanup_done = True
     logger.info("[Main] 正在清理资源...")
-    try:
-        stop_monitor_service()
-    except Exception as e:
-        logger.error(f"[Main] 停止监控服务时出错: {e}")
+    if is_dry_run():
+        # 试启动只读自检：不回写配置、不落历史，避免污染生产数据
+        logger.info("[Main] DRY_RUN 清理：跳过配置回写与历史落盘")
+        return
     try:
         save_config(cfg)
         logger.info("[Main] 配置已自动对齐保存")
@@ -251,7 +287,9 @@ if __name__ == "__main__":
     os.environ.setdefault("NO_PROXY", "127.0.0.1,localhost")
     atexit.register(_do_cleanup)
 
-    if not acquire_single_instance_lock():
+    if is_dry_run():
+        logger.info("[Main] DRY_RUN 模式：跳过单实例锁，使用独立数据目录做初始化自检")
+    elif not acquire_single_instance_lock():
         logger.critical(
             "[Main] 已有 Yuki 实例在运行（data/yuki.lock 被占用），本次启动中止。"
             "如需并行调试请设置 YUKI_ALLOW_MULTI_INSTANCE=1"
@@ -260,14 +298,27 @@ if __name__ == "__main__":
 
     try:
         components = initialize_components()
-        session_pipeline = SessionPipeline(components, group_active_state)
+        runtime_components = components
+        group_active_state = ensure_group_state(load_group_state(), cfg.TARGET_GROUPS)
+        session_pipeline = ModeAwarePipeline(components, group_active_state, mode_router)
         components["engine"].process_callback = main_process
-        start_context_debug_webui_if_enabled()
+        init_data_dir()
+        session_pipeline.autonomous = AutonomousCoordinator(session_pipeline, router=mode_router)
+        components["engine"].autonomous = session_pipeline.autonomous
+        if not is_dry_run():
+            session_pipeline.autonomous.sweep_stale_runs()
+        start_health_probe(components)
+        if not is_dry_run():
+            start_context_debug_webui_if_enabled()
 
         warmup_groups(components["yuki"], components["history_manager"])
 
-        start_monitor_service()
-        asyncio.run(run_runtime())
+        if is_dry_run():
+            # 试启动门：初始化全部通过即算成功，不接管 NapCat、不消费消息
+            logger.info("[System] DRY_RUN 通过：初始化成功，跳过 NapCat 接管，退出码 0")
+            sys.exit(0)
+
+        asyncio.run(run_runtime(components))
 
     except KeyboardInterrupt:
         logger.info("[Main] 收到中断信号，正在退出...")

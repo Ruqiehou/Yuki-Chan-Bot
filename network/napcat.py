@@ -41,10 +41,22 @@ DOWNLOAD_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__fi
 RECONNECT_DELAY = 3.0      # 断线后的重连间隔（秒）
 EVENT_QUEUE_MAX = 2000     # 入站事件队列上限，满了丢最旧的一条
 DEFAULT_TIMEOUT = 5.0      # call() 默认等待响应的秒数
+# 单帧上限：NapCat 的 get_file 响应可能带上整个文件的 base64（数 MB 起），
+# websockets 默认 1MB 会直接以 1009 关闭连接，表现为"获取文件失败"。
+MAX_FRAME_BYTES = 64 * 1024 * 1024
+FILE_TIMEOUT = 60.0        # 大文件的 base64 传输 + 解码可能超过默认 5s
 
 
 def _is_private(mode: str) -> bool:
     return mode in {"private", "master_private"}
+
+
+def _sanitize_download_filename(name: str | None, fallback: str) -> str:
+    """清理下载文件名，剥离路径组件以防目录穿越。"""
+    raw = str(name or "").replace("\\", "/").strip()
+    base = os.path.basename(raw).strip().strip(".")
+    base = re.sub(r"[\x00-\x1f/\\]+", "_", base)
+    return base or fallback
 
 
 # ==================== CQ 码文本工具（纯函数，无 I/O） ====================
@@ -183,6 +195,11 @@ class NapCatGateway:
             return bool(getattr(ws, "open", False))
         return getattr(ws, "state", None) == State.OPEN
 
+    @property
+    def connected(self) -> bool:
+        """真实连接状态。探针用它判断 NapCat 是否在线（不要用 engine.napcat_online，那是乐观默认值）。"""
+        return self._is_open(self.websocket)
+
     async def _connect(self):
         """返回一个真正 OPEN 的连接；失效则重建。"""
         async with self._connect_lock:
@@ -195,7 +212,8 @@ class NapCatGateway:
             url = self._url_with_token()
             kwargs = {"ssl": create_ssl_context()} if urlparse(url).scheme == "wss" else {}
             self.websocket = await websockets.connect(
-                url, ping_interval=20, ping_timeout=60, close_timeout=10, **kwargs
+                url, ping_interval=20, ping_timeout=60, close_timeout=10,
+                max_size=MAX_FRAME_BYTES, **kwargs
             )
             logger.info(f"[NapCat] 连接已建立: {self.ws_url}")
             return self.websocket
@@ -301,30 +319,43 @@ class NapCatGateway:
     # ==================== 出站动作 ====================
 
     async def send(self, chat_id, message, mode="private"):
-        """发送文本或 CQ 码。流式回复走这里：发完即返回，不等响应。"""
+        """发送文本或 CQ 码；通过 call() 取回 NapCat 返回的 message_id（失败返回 None）。"""
         is_private = _is_private(mode)
         action = "send_private_msg" if is_private else "send_group_msg"
         params = {"message": message, "user_id" if is_private else "group_id": int(chat_id)}
-        for attempt in range(cfg.MAX_RETRIES):
-            try:
-                ws = await self._connect()
-                await ws.send(json.dumps({"action": action, "params": params}, ensure_ascii=False))
-                return
-            except Exception as exc:
-                logger.error(f"[NapCat] 发送失败（第 {attempt + 1} 次）: {exc}")
-                self.websocket = None
-                if attempt == cfg.MAX_RETRIES - 1:
-                    raise
-                await asyncio.sleep(1)
+        resp = await self.call(action, params)
+        if not isinstance(resp, dict):
+            return None
+        if resp.get("status") not in (None, "ok"):
+            logger.warning(f"[NapCat] {action} 返回非成功状态: {resp.get('status')} {resp.get('message', '')}")
+            return None
+        data = resp.get("data")
+        return data.get("message_id") if isinstance(data, dict) else None
 
     async def send_local_image(self, chat_id, local_path, mode="private"):
-        await self.send(chat_id, f"[CQ:image,file=file:///{os.path.abspath(local_path)}]", mode=mode)
+        return await self.send(chat_id, f"[CQ:image,file=file:///{os.path.abspath(local_path)}]", mode=mode)
 
-    async def send_local_file(self, chat_id, local_path, mode="private"):
-        await self.send(chat_id, f"[CQ:file,file=file:///{os.path.abspath(local_path)}]", mode=mode)
+    async def send_local_file(self, chat_id, local_path, mode="private", name: str | None = None):
+        """发送本地文件：优先使用 upload_private_file / upload_group_file 动作，失败时回退 CQ 码。"""
+        abs_path = os.path.abspath(local_path)
+        file_name = name or os.path.basename(abs_path)
+        is_private = _is_private(mode)
+        action = "upload_private_file" if is_private else "upload_group_file"
+        params = {
+            "user_id" if is_private else "group_id": int(chat_id),
+            "file": abs_path,
+            "name": file_name,
+        }
+        resp = await self.call(action, params, timeout=FILE_TIMEOUT)
+        if isinstance(resp, dict) and resp.get("status") in (None, "ok") and resp.get("retcode", 0) == 0:
+            data = resp.get("data")
+            mid = data.get("message_id") if isinstance(data, dict) else None
+            return mid if mid is not None else True
+        logger.warning(f"[NapCat] {action} 未成功，回退 CQ:file 方式发送: {file_name}")
+        return await self.send(chat_id, f"[CQ:file,file=file:///{abs_path}]", mode=mode)
 
     async def send_local_voice(self, chat_id, local_path, mode="group"):
-        await self.send(chat_id, f"[CQ:record,file=file:///{os.path.abspath(local_path)}]", mode=mode)
+        return await self.send(chat_id, f"[CQ:record,file=file:///{os.path.abspath(local_path)}]", mode=mode)
 
     async def send_poke(self, user_id, group_id):
         """戳一戳（仅群聊）。返回 NapCat 响应字典。"""
@@ -340,7 +371,7 @@ class NapCatGateway:
 
     async def get_file(self, file_id: str):
         """按 file_id 取文件信息（可能含 base64 / url / 本地路径）。"""
-        return await self.call("get_file", {"file_id": file_id})
+        return await self.call("get_file", {"file_id": file_id}, timeout=FILE_TIMEOUT)
 
     async def download_file(self, file_id: str, filename: str = None) -> dict:
         """按 file_id 取回文件并落到 workspace/。
@@ -370,7 +401,8 @@ class NapCatGateway:
             except Exception as exc:
                 logger.error(f"[NapCat] 读取本地文件失败: {exc}")
 
-        name = filename or data.get("file_name") or f"file_{datetime.now():%Y%m%d_%H%M%S}_{str(file_id)[:8]}"
+        fallback_name = f"file_{datetime.now():%Y%m%d_%H%M%S}_{str(file_id)[:8]}"
+        name = _sanitize_download_filename(filename or data.get("file_name"), fallback_name)
 
         if content is None:
             if data.get("url"):

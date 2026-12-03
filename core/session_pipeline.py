@@ -1,20 +1,48 @@
 # core/session_pipeline.py
 import asyncio
 import datetime
-import os
-import random
 import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
 from config import cfg
-from core.reply_format import clean_visible_reply
+from core.brain import YukiState
+from core.focus import focus_manager
+from core.history_filter import dialogue_length
+from core.outbound_sender import (
+    OutboundReplySender,
+    record_sent_message_id,
+    select_kept_memes,
+    valid_message_id,
+)
+from core.recall_cache import recall_cache_store
+from core.reply_watch import (
+    auto_subscribe,
+    build_high_spirits_event_builder,
+    high_spirits_burst_left,
+    high_spirits_can_followup,
+    high_spirits_guard_active,
+    is_human_incoming,
+    resolve,
+    subscribe,
+)
+from core.sft_logger import record_pipeline_sft_turn, sft_trace_logger
+from core.toolchain import SKIP_REPLY_MARKER
+from init import default_group_active
 from modules.debug.context_snapshot import PIPELINE_STAGES, context_snapshot_store
+from modules.vision.prefetch import prefetch_images, resolve_image
+from utils.background_tasks import spawn_background_task
 from utils.logger import get_logger
-from utils.paths import normalize_stored_path
 
 logger = get_logger("session_pipeline")
+
+
+# ---------- 预编译正则 / 常量 ----------
+
+_QUOTED_PREFIX_RE = re.compile(r'^【"[^"]*"】说:\s*')
+_ALWAYS_REPLY_MODES = frozenset({"private", "master_private"})
+_REPLYABLE_MODES = frozenset({"group", "private", "master_private"})
 
 
 @dataclass
@@ -31,6 +59,8 @@ class IncomingMessage:
     status: str = "received"
     tags: set[str] = field(default_factory=set)
     segments: list[dict] = field(default_factory=list)
+    is_catchup: bool = False
+    is_maid_report: bool = False
 
     @classmethod
     def from_mapping(cls, data: dict) -> "IncomingMessage":
@@ -48,6 +78,8 @@ class IncomingMessage:
             status=data.get("status", "received"),
             tags=set(data.get("tags") or []),
             segments=list(data.get("segments") or []),
+            is_catchup=bool(data.get("is_catchup", False)),
+            is_maid_report=bool(data.get("is_maid_report", False)),
         )
 
     def to_dict(self) -> dict:
@@ -63,7 +95,19 @@ class IncomingMessage:
             "status": self.status,
             "tags": sorted(self.tags),
             "segments": self.segments,
+            "is_catchup": self.is_catchup,
+            "is_maid_report": self.is_maid_report,
         }
+
+    @property
+    def is_system_injected(self) -> bool:
+        """系统注入的消息（补台 / 小女仆汇报 / 定时器）不算真人到达。"""
+        return bool(
+            self.is_catchup
+            or self.is_maid_report
+            or "catchup" in self.tags
+            or "maid_report" in self.tags
+        )
 
 
 class SessionPipeline:
@@ -78,15 +122,27 @@ class SessionPipeline:
         self.engine = components["engine"]
         self.sticker_manager = components.get("sticker_manager")
         self.image_store = components.get("image_store")
+        self.sft_logger = components.get("sft_logger") or sft_trace_logger
+        self.outbound = OutboundReplySender(
+            get_sender=lambda: self.sender,
+            get_yuki=lambda: self.yuki,
+            get_sticker_manager=lambda: getattr(self, "sticker_manager", None),
+        )
         self.group_active_state = group_active_state
+        if self.engine is not None and not isinstance(self.engine, MagicMock if "MagicMock" in globals() else ()):
+            try:
+                self.engine.group_active_state = group_active_state
+            except Exception:
+                pass
 
-        # --- 极简重构的防抖与锁机制 ---
-        self._timer_tasks: dict = {}  # chat_id -> asyncio.Task (当前正在计时的防抖任务)
-        self._chat_locks: dict = {}  # chat_id -> asyncio.Lock (确保处理管线串行)
+        # --- 防抖与锁机制 ---
+        self._timer_tasks: dict = {}    # chat_id -> asyncio.Task (当前正在计时的防抖任务)
+        self._chat_locks: dict = {}     # chat_id -> asyncio.Lock (确保处理管线串行)
         self._skip_debounce: dict = {}  # chat_id -> bool (是否跳过本次防抖的持久化标志)
 
         self.last_process_end_time: dict = {}
-        self.last_msg_time = {}
+        self.last_msg_time: dict = {}
+        self._recent_msg_times: dict = {}  # chat_id -> 最近真人消息时间戳（用于估算等待）
 
         self.stages = [
             self.prepare_message_batch,
@@ -98,13 +154,47 @@ class SessionPipeline:
             self.send_reply,
             self.finalize_conversation,
         ]
+        try:
+            context_snapshot_store.bind_runtime(
+                yuki=self.yuki, sender=self.sender, group_active_state=self.group_active_state
+            )
+        except Exception:
+            pass
+
+    # ---------------------------------------------------------------
+    # 基础设施
+    # ---------------------------------------------------------------
 
     def _get_lock(self, chat_id: str) -> asyncio.Lock:
         if chat_id not in self._chat_locks:
             self._chat_locks[chat_id] = asyncio.Lock()
         return self._chat_locks[chat_id]
 
-    # (保留原本的 _mark_stage 和 _update_snapshot 不变)
+    def cancel_pending(self, chat_id: str) -> None:
+        """清空指定会话的待处理缓冲并取消正在倒计时的防抖任务（如群聊休眠时）。"""
+        cid = str(chat_id)
+        self.yuki.message_buffer[cid] = []
+        self._skip_debounce.pop(cid, None)
+        task = self._timer_tasks.pop(cid, None)
+        if task and not task.done():
+            task.cancel()
+        legacy_tasks = getattr(self.yuki, "buffer_tasks", None)
+        if isinstance(legacy_tasks, dict):
+            legacy = legacy_tasks.pop(cid, None)
+            if legacy and not legacy.done():
+                legacy.cancel()
+
+    def _schedule_image_prefetch(self, content: str):
+        """入队阶段就为消息中的图片起后台预取任务，不阻塞消息缓冲。"""
+        if not cfg.IMAGE_PREFETCH_ENABLED or not self.meme_processor or not content:
+            return
+        try:
+            _, images_info = self.meme_processor.extract_urls_from_text(content)
+        except Exception as exc:
+            logger.debug(f"[ImagePrefetch] 提取图片失败，跳过预取: {exc}")
+            return
+        prefetch_images(self.meme_processor, images_info)
+
     def _mark_stage(self, context, stage_name, status="done", error=None):
         snapshot_id = context.get("debug_snapshot_id")
         if not snapshot_id:
@@ -120,8 +210,10 @@ class SessionPipeline:
             errors.append({"stage": stage_name, "error": str(error)})
             context["debug_errors"] = errors
         try:
-            context_snapshot_store.update(snapshot_id, stage=stage_name, stage_status=status, latency=latency,
-                                          errors=errors)
+            context_snapshot_store.update(
+                snapshot_id, stage=stage_name, stage_status=status,
+                latency=latency, errors=errors,
+            )
         except Exception:
             pass
 
@@ -134,39 +226,67 @@ class SessionPipeline:
         except Exception:
             pass
 
-    # ------------------- 核心逻辑重写 -------------------
+    # ---------------------------------------------------------------
+    # 入队（防抖 + 排队）
+    # ---------------------------------------------------------------
 
-    async def enqueue_message(self, chat_id, mode, message_obj=None, debounce_flag=True, force_reply=None,
-                              ice_break=False):
+    def _append_poke_to_buffer(self, buffer: list, incoming: IncomingMessage) -> bool:
+        """把「连续戳同一目标」合并成一条；返回是否已合并。"""
+        if incoming.source != "napcat.notice.poke" or not buffer:
+            return False
+        last = buffer[-1]
+        last_base = last.get("poke_base") or last.get("content")
+        if (last.get("source") != "napcat.notice.poke"
+                or last.get("user_id") != incoming.user_id
+                or last_base != incoming.content):
+            return False
+        count = last.get("poke_count", 1) + 1
+        last["poke_base"] = last_base
+        last["poke_count"] = count
+        last["content"] = f"{last_base} x{count}"
+        return True
+
+    def _buffer_incoming(self, chat_id_str, message_obj) -> IncomingMessage | None:
+        """把一条入站消息写进缓冲区并维护相关状态（不动定时器/锁）。
+
+        模式层在非 chat 模式下复用这段逻辑：只入缓冲、不建处理任务。
+        """
+        if not message_obj:
+            return None
+        incoming = IncomingMessage.from_mapping(message_obj)
+        if not incoming.owner_id:
+            incoming.owner_id = chat_id_str
+        buffer = self.yuki.message_buffer.setdefault(chat_id_str, [])
+        if not self._append_poke_to_buffer(buffer, incoming):
+            buffer.append(incoming.to_dict())
+        self.last_msg_time[chat_id_str] = time.time()
+        # 有人来了就算等到了：解除回复订阅，避免 Yuki 继续追击。
+        # 补台/小女仆汇报/定时器属于系统注入，不算真人到达。
+        if is_human_incoming(incoming) and not incoming.is_system_injected:
+            resolve(chat_id_str, "human_message")
+            self._record_human_timestamp(chat_id_str)
+            # 真人接话打断连发链：独处回群后的连发额度回满（不限高涨期则无副作用）
+            reset_burst = getattr(self.yuki, "reset_high_spirits_burst", None)
+            if callable(reset_burst):
+                try:
+                    reset_burst(chat_id_str)
+                except Exception:
+                    pass
+        # 消息一到就后台预取图片，把下载与图像理解挪出回复关键路径
+        self._schedule_image_prefetch(incoming.content)
+        return incoming
+
+    async def enqueue_message(self, chat_id, mode, message_obj=None, debounce_flag=True,
+                              force_reply=None, ice_break=False):
         """核心入列机制：写入缓冲 -> 重置定时器 -> 等待执行锁"""
         chat_id_str = str(chat_id)
 
         # 1. 安全写入缓冲区
-        if message_obj:
-            incoming_message = IncomingMessage.from_mapping(message_obj)
-            if not incoming_message.owner_id:
-                incoming_message.owner_id = chat_id_str
-            buffer = self.yuki.message_buffer.setdefault(chat_id_str, [])
-            merged = False
-            if incoming_message.source == "napcat.notice.poke" and buffer:
-                last = buffer[-1]
-                last_base = last.get("poke_base") or last.get("content")
-                # 同一人连续戳同一目标时，合并为一条并累计次数，压缩上下文占用
-                if (last.get("source") == "napcat.notice.poke"
-                        and last.get("user_id") == incoming_message.user_id
-                        and last_base == incoming_message.content):
-                    count = last.get("poke_count", 1) + 1
-                    last["poke_base"] = last_base
-                    last["poke_count"] = count
-                    last["content"] = f"{last_base} x{count}"
-                    merged = True
-            if not merged:
-                buffer.append(incoming_message.to_dict())
-            self.last_msg_time[chat_id_str] = time.time()
+        self._buffer_incoming(chat_id_str, message_obj)
 
         # 2. 本轮是否需要跳过防抖：被直接叫到（名字/被 @）时上游会带
         #    debounce_flag=False + force_reply=True，这里把状态锁住供定时器读取
-        should_skip = (force_reply is not None and force_reply) or (not debounce_flag) or ice_break
+        should_skip = bool(force_reply) or not debounce_flag or ice_break
         if should_skip:
             self._skip_debounce[chat_id_str] = True
 
@@ -177,31 +297,30 @@ class SessionPipeline:
         # 4. 创建新的控制流 (按序执行：计时 -> 获取锁 -> 消费)
         async def _wait_and_process():
             try:
-                # 步骤A：严格防抖。如果在计时期间被新消息 cancel，会直接抛出 CancelledError 重新排队
+                # 步骤A：严格防抖。计时期间被新消息 cancel 会直接抛 CancelledError 重新排队
                 if not self._skip_debounce.get(chat_id_str, False):
                     await asyncio.sleep(cfg.DEBOUNCE_TIME)
 
                 # 步骤B：计时结束，说明这批消息落定，清空 skip 标志位以备下一轮
                 self._skip_debounce[chat_id_str] = False
 
-                # 从定时器字典中将自己摘除，防止在获取锁执行期间，被无关的新消息错误 Cancel
+                # 从定时器字典中摘除自己，避免获取锁执行期间被无关新消息错误 Cancel
                 if self._timer_tasks.get(chat_id_str) == asyncio.current_task():
                     self._timer_tasks.pop(chat_id_str, None)
 
-                # 步骤C：非阻塞排队。如果上一个管线（例如长耗时的工具链调用）还没跑完，这里乖乖等待
-                # (修复 Bug：解决工具链期间新消息直接被消费没有防抖，现在它们会先防抖，然后在这里等锁)
+                # 步骤C：非阻塞排队。上一个管线（如长耗时工具链）没跑完时在此等待
                 async with self._get_lock(chat_id_str):
                     # 获取锁后进行空载检查
                     if not self.yuki.message_buffer.get(chat_id_str) and not force_reply and not ice_break:
                         return
-                    if mode == "group" and not self.group_active_state.get(chat_id_str, True):
+                    if mode == "group" and not self.group_active_state.get(chat_id_str, default_group_active()):
                         return
 
                     # 执行唯一的一次流转，不使用 while True 死循环
                     await self.run_once(chat_id_str, mode, debounce_flag, force_reply, ice_break)
 
             except asyncio.CancelledError:
-                # 收到新消息，当前倒计时作废，这属于防抖的正常现象
+                # 收到新消息，当前倒计时作废，属于防抖的正常现象
                 pass
             except Exception as e:
                 logger.error(f"[Pipeline] 管道处理异常 {chat_id_str}: {e}")
@@ -209,6 +328,10 @@ class SessionPipeline:
         task = asyncio.create_task(_wait_and_process())
         self._timer_tasks[chat_id_str] = task
         return task
+
+    # ---------------------------------------------------------------
+    # 单次流水线
+    # ---------------------------------------------------------------
 
     def _new_pipeline_context(self, chat_id, mode, debounce_flag, force_reply, ice_break) -> dict:
         """创建单次管线上下文，集中声明跨阶段数据的初始形态。"""
@@ -229,7 +352,9 @@ class SessionPipeline:
         try:
             context["debug_snapshot_id"] = context_snapshot_store.put({
                 "chat_id": str(chat_id), "mode": mode, "stage": "run_once",
-                "should_reply": None, "tool_context": {"pipeline_stages": PIPELINE_STAGES}
+                "should_reply": None, "ice_break": bool(ice_break),
+                "force_reply": bool(force_reply),
+                "tool_context": {"pipeline_stages": PIPELINE_STAGES},
             })
         except Exception:
             pass
@@ -249,7 +374,10 @@ class SessionPipeline:
                 return context
         return context
 
-    # ------------------- 阶段一精简 -------------------
+    # ---------------------------------------------------------------
+    # 阶段一：读取缓冲
+    # ---------------------------------------------------------------
+
     async def prepare_message_batch(self, context):
         """防抖已在外部完成，此处只需极简读取缓冲，无需任何 Sleep 逻辑"""
         chat_id, mode = context["chat_id"], context["mode"]
@@ -257,13 +385,14 @@ class SessionPipeline:
         if context.get("ice_break"):
             recent_msgs = self.history_manager.get_session(chat_id)[-5:]
             context["combined_text"] = "".join(
-                [m['content'] for m in recent_msgs if m.get("role") != "system"]) or "（群聊安静中）"
+                m["content"] for m in recent_msgs if m.get("role") != "system"
+            ) or "（群聊安静中）"
             context["message_objs"] = []
             context["first_time"] = time.time()
             await self.yuki.boost_activity(chat_id)
             return context
 
-        if mode == "group" and not self.group_active_state.get(str(chat_id), True):
+        if mode == "group" and not self.group_active_state.get(str(chat_id), default_group_active()):
             self.yuki.pop_buffer(chat_id)
             context["stop"] = True
             return context
@@ -275,21 +404,74 @@ class SessionPipeline:
             return context
 
         cid = str(chat_id)
-        if cid not in self.yuki.message_buffer:
-            self.yuki.message_buffer[cid] = []
-
+        self.yuki.message_buffer.setdefault(cid, [])
         incoming_messages = self.yuki.pop_buffer(cid)
         if not incoming_messages and not context["force_reply"]:
             context["stop"] = True
             return context
 
+        if any(m.get("is_catchup") for m in incoming_messages if isinstance(m, dict)):
+            # 补台是系统注入的「你不在的时候发生了什么」，必须走一次真实回复
+            context["force_reply"] = True
+
         context["first_time"] = time.time()
         context["incoming_messages"] = incoming_messages
         context["message_objs"] = incoming_messages
         await self.yuki.boost_activity(chat_id)
+        senders = []
+        for m in incoming_messages:
+            if isinstance(m, dict):
+                nm = str(m.get("name") or m.get("user_id") or "").strip()
+                if nm and nm not in senders:
+                    senders.append(nm)
+        self._update_snapshot(context, incoming_count=len(incoming_messages), senders=senders)
         return context
 
-    # ------------------- 后续阶段（除 finalize 记录时间外无改动） -------------------
+    # ---------------------------------------------------------------
+    # 阶段二：内容归一化
+    # ---------------------------------------------------------------
+
+    @staticmethod
+    def _merge_consecutive_messages(incoming_messages: list[dict]) -> str:
+        """合并同一用户连续消息，去掉重复前缀。"""
+        merged_contents: list[str] = []
+        previous_user_id = None
+        for message in incoming_messages:
+            user_id = message.get("user_id")
+            text = message["content"]
+            if user_id and user_id == previous_user_id and text.startswith("【"):
+                text = _QUOTED_PREFIX_RE.sub("", text)
+            merged_contents.append(text)
+            previous_user_id = user_id
+        return "\n".join(merged_contents)
+
+    async def _understand_images(self, images_info: list[dict]) -> list[tuple[dict, Any]]:
+        """并发解析所有图片；预取命中的直接复用结果。"""
+        async def understand_one(img):
+            result = await resolve_image(self.meme_processor, img["url"], img["is_meme"])
+            return img, result
+
+        return await asyncio.gather(*(understand_one(img) for img in images_info))
+
+    @staticmethod
+    def _format_image_result(img: dict, result: Any) -> tuple[str, Any]:
+        """返回 (占位符替换文本, native_attachment)。"""
+        is_meme = img["is_meme"]
+        desc = result.get("description", "未知图片/表情") if isinstance(result, dict) else result
+        desc = str(desc or "").strip()
+        idx = result.get("index") if isinstance(result, dict) else None
+        idx_tag = f"[img:{idx}]" if idx else ""
+        kind = "表情" if is_meme else "图片"
+
+        if result.get("native"):
+            return f"[图片]{idx_tag}", result.get("attachment")
+        if desc:
+            if not is_meme:
+                logger.debug(f"[Pipeline_meme]收到[{kind}:{desc}]{idx_tag}")
+            return f"[{kind}:{desc}]{idx_tag}", None
+        # 识别为空/失败时也必须占掉一个占位符，否则占位符会原样漏进模型上下文
+        return f"[{kind}:未知图片/表情]{idx_tag}", None
+
     async def normalize_incoming_content(self, context):
         """合并消息、理解图片、解析 CQ 码，生成用户输入文本。"""
         # 破冰模式已在 prepare_message_batch 中设置 combined_text，直接跳过
@@ -299,63 +481,31 @@ class SessionPipeline:
         chat_id = context["chat_id"]
         incoming_messages = context.get("incoming_messages") or context["message_objs"]
 
-        # 更新用户昵称到QQ号的映射
+        # 更新用户昵称到 QQ 号的映射
         for m in incoming_messages:
             if m.get("user_id") and m.get("name"):
                 self.yuki.user_mapping.update(chat_id, m["name"], m["user_id"])
-        # ========================================
 
-        # 合并同一用户连续消息，去掉重复前缀
-        merged_contents = []
-        previous_user_id = None
-        for message in incoming_messages:
-            user_id = message.get("user_id")
-            text = message["content"]
-            if user_id and user_id == previous_user_id and text.startswith("【"):
-                # 同一用户连续消息，去掉前缀
-                text = re.sub(r'^【"[^"]*"】说:\s*', '', text)
-            merged_contents.append(text)
-            previous_user_id = user_id
-        combined_text = "\n".join(merged_contents)
+        combined_text = self._merge_consecutive_messages(incoming_messages)
 
         modified_text, images_info = self.meme_processor.extract_urls_from_text(combined_text)
-        native_images = []
+        native_images: list[Any] = []
         if images_info:
-            # 并发执行所有图片理解
-            async def understand_image(img):
-                url = img["url"]
-                is_meme = img["is_meme"]
-                if cfg.LLM_NATIVE_VISION_ENABLED and not is_meme and self.image_store:
-                    result = await self.meme_processor.register_from_url(url)
-                    if result.get("attachment"):
-                        return img, {**result, "native": True}
-                result = await self.meme_processor.understand_from_url(url, is_meme=is_meme)
-                return img, result
-
-            tasks = [understand_image(img) for img in images_info]
-            results = await asyncio.gather(*tasks)
-
-            understood_contents = []
-            for img, result in results:
-                is_meme = img["is_meme"]
-                desc = result.get("description", "未知图片/表情") if isinstance(result, dict) else result
-                idx = result.get("index") if isinstance(result, dict) else None
-                idx_tag = f"[img:{idx}]" if idx else ""
-
-                if result.get("native"):
-                    attachment = result.get("attachment")
-                    if attachment:
-                        native_images.append(attachment)
-                    understood_contents.append(f"[图片]{idx_tag}")
-                elif is_meme and desc:
-                    understood_contents.append(f"[表情:{desc}]{idx_tag}")
-                elif not is_meme and desc:
-                    understood_contents.append(f"[图片:{desc}]{idx_tag}")
-                    logger.debug(f"[Pipeline_meme]收到[图片:{desc}]{idx_tag}")
+            understood_contents: list[str] = []
+            for img, result in await self._understand_images(images_info):
+                placeholder, attachment = self._format_image_result(img, result)
+                if attachment:
+                    native_images.append(attachment)
+                understood_contents.append(placeholder)
 
             combined_text = modified_text
             for content in understood_contents:
                 combined_text = combined_text.replace("[图片占位符]", content, 1)
+
+        # 兜底清扫：无论上游有没有解析出图片，都不允许占位符漏给模型
+        if "[图片占位符]" in combined_text:
+            logger.warning("[Pipeline] 检测到未替换的图片占位符，已降级为 [图片]")
+            combined_text = combined_text.replace("[图片占位符]", "[图片]")
 
         combined_text = await self.sender.parse_cq_codes(combined_text, chat_id)
         combined_text = combined_text.replace("\n", " | ").strip()
@@ -369,12 +519,33 @@ class SessionPipeline:
         )
         return context
 
+    # ---------------------------------------------------------------
+    # 阶段三：加载上下文
+    # ---------------------------------------------------------------
+
     async def prepare_chat_context(self, context):
         """加载上下文，确保系统提示词存在，并追加当前用户消息。"""
         logger.debug("[Pipeline] 加载上下文信息")
         chat_id = str(context["chat_id"])
         mode = context["mode"]
         system_prompt = self.yuki.get_setting(mode)
+
+        incoming_messages = context.get("incoming_messages") or context.get("message_objs") or []
+        jump_prompts, matched_jump_tags = focus_manager.apply_incoming_jumps(
+            chat_id,
+            self.history_manager,
+            incoming_messages,
+            system_prompt=system_prompt,
+        )
+        if matched_jump_tags:
+            context["focus_jump"] = True
+            if "art_gacha_jump" in matched_jump_tags:
+                context["art_gacha_jump"] = True
+            context["force_reply"] = True
+            if jump_prompts:
+                context["combined_text"] = (
+                    f"{context['combined_text']}\n" + "\n".join(jump_prompts)
+                )
 
         current_time_str = datetime.datetime.now().strftime("%Y年%m月%d日%H:%M")
         session = self.history_manager.append_session_message(
@@ -391,53 +562,60 @@ class SessionPipeline:
         context["session"] = session
         context["current_time_str"] = current_time_str
         self._update_snapshot(
-            context,
-            current_time_str=current_time_str,
-            message_count=len(session),
+            context, current_time_str=current_time_str, message_count=len(session)
         )
         logger.debug("[Pipeline] 上下文加载完成")
         return context
 
-    async def decide_reply_action(self, context):
-        """群聊中判断是否继续回复；潜水时保留用户上下文。"""
-        # 破冰模式强制回复，跳过决策
-        if context.get("ice_break"):
-            return context
+    # ---------------------------------------------------------------
+    # 阶段四：RAG 检索
+    # ---------------------------------------------------------------
 
-        # 私聊、桌宠和聚焦模式：永远回复，跳过群聊潜水决策
-        if context["mode"] in {"private", "master_private", "desktop_pet", "browser_interaction"}:
-            self._update_snapshot(context, should_reply=True)
-            return context
+    @staticmethod
+    def _recall_key(item: dict) -> str:
+        """召回条目去重键：正文 + 时间戳。"""
+        content = str(item.get("content") or "")
+        meta = item.get("metadata") or {}
+        return f"{meta.get('timestamp', '')}::{content}"
 
-        chat_id = context["chat_id"]
-        mode = context["mode"]
-        session = context["session"]
+    def _merge_recent_recall(self, chat_id: str, new_results: list[dict]) -> list[dict]:
+        """把最近两轮各自召回的 top-1 带进本轮，剩余名额用本轮新召回补齐。
 
-        # 从已检索的 RAG 结果中计算话题兴趣度
-        rag_interest = 0.0
-        relevant_diaries = context.get("relevant_diaries", [])
-        if relevant_diaries:
-            rag_interest = sum(d.get("score", 0) for d in relevant_diaries) / len(relevant_diaries)
+        列表顺序 = 本轮新召回（分数从高到低）+ 保留条目（远→近），
+        经 prompts 的 reversed() 注入后，提示词里是「保留条目（近→远）+ 新召回（低→高）」。
+        """
+        top_k = max(1, int(cfg.INJECT_TOP_K))
+        history: list[dict] = recall_cache_store.get(chat_id)
 
-        if mode == "group" and not await self.engine.decide_to_reply(
-            session,
-            context["message_objs"],
-            chat_id,
-            force_reply=context["force_reply"],
-            rag_interest=rag_interest,
-        ):
-            self.history_manager.replace_session(chat_id, session)
-            logger.info(f"[Pipeline] {cfg.ROBOT_NAME.title()} 决定继续潜水")
-            context["stop"] = True
-            self._update_snapshot(context, should_reply=False)
-        else:
-            self._update_snapshot(context, should_reply=True)
-        return context
+        carried: list[dict] = []
+        seen: set[str] = set()
+        for item in reversed(history):  # 越近的一轮回带得越靠前
+            key = self._recall_key(item)
+            if key in seen:
+                continue
+            seen.add(key)
+            carried.append(item)
+
+        picked_new: list[dict] = []
+        for item in new_results:
+            if len(carried) + len(picked_new) >= top_k:
+                break
+            key = self._recall_key(item)
+            if key in seen:
+                continue
+            seen.add(key)
+            picked_new.append(item)
+
+        if new_results:
+            history.append(new_results[0])
+            del history[:-2]
+            recall_cache_store.put(chat_id, history)
+        return picked_new + carried
 
     async def retrieve_memories(self, context):
         """根据输入长度动态检索相关日记。"""
         if not cfg.RAG_ENABLED:
-            logger.debug(f"[Pipeline] RAG 已关闭，跳过日记检索，直接使用上下文")
+            logger.debug("[Pipeline] RAG 已关闭，跳过日记检索，直接使用上下文")
             context["relevant_diaries"] = []
             return context
 
@@ -451,13 +629,16 @@ class SessionPipeline:
         ]
         dynamic_top_k = 10 if len(combined_text) > 100 else 8
 
-        relevant_diaries = self.memory_rag.search_diaries(
+        relevant_diaries = await asyncio.to_thread(
+            self.memory_rag.search_diaries,
             combined_text,
             chat_id=chat_id,
             speaker_names=speaker_names,
             top_k_keywords=dynamic_top_k,
-            n_results=8
+            n_results=cfg.INJECT_TOP_K,
         )
+        context["recall_new_results"] = relevant_diaries
+        relevant_diaries = self._merge_recent_recall(chat_id, relevant_diaries)
         logger.debug(f"[Pipeline] 检索到 {len(relevant_diaries)} 条相关日记")
         logger.info(
             f"[Pipeline] [{chat_id}] 回忆 {len(relevant_diaries)} 条"
@@ -467,6 +648,119 @@ class SessionPipeline:
         context["relevant_diaries"] = relevant_diaries
         self._update_snapshot(context, relevant_diaries=relevant_diaries)
         return context
+
+    # ---------------------------------------------------------------
+    # 阶段五：决策是否回复
+    # ---------------------------------------------------------------
+
+    @staticmethod
+    def _compute_rag_interest(relevant_diaries: list[dict]) -> float:
+        """从 RAG 结果中取纯语义分（不加权），作为群聊回复兴趣度。"""
+        if not relevant_diaries:
+            return 0.0
+        avg = sum(d.get("relevance", d.get("score", 0)) for d in relevant_diaries) / len(relevant_diaries)
+        return min(1.0, max(0.0, avg))
+
+    async def decide_reply_action(self, context):
+        """群聊中判断是否继续回复；潜水时保留用户上下文。"""
+        chat_id = context["chat_id"]
+        cid = str(chat_id)
+        rag_interest = self._compute_rag_interest(
+            context.get("recall_new_results", context.get("relevant_diaries", []))
+        )
+        try:
+            energy_val = round(float(getattr(self.yuki, "energy", {}).get(cid, cfg.INITIAL_ENERGY)), 1)
+            activity_val = round(float(getattr(self.yuki, "group_activity", {}).get(cid, 0.0)), 2)
+            bioclock_val = round(float(YukiState.get_smooth_time_weight()), 3)
+        except Exception:
+            energy_val, activity_val, bioclock_val = None, None, None
+
+        # 破冰模式或聚焦直达跳跃指令强制回复，跳过决策
+        if context.get("ice_break") or context.get("focus_jump") or context.get("art_gacha_jump"):
+            self._update_snapshot(
+                context, should_reply=True, rag_interest=round(rag_interest, 3),
+                energy=energy_val, activity=activity_val, bioclock=bioclock_val,
+            )
+            return context
+
+        # 私聊 / 桌宠 / 聚焦模式：永远回复，跳过群聊潜水决策
+        if context["mode"] in _ALWAYS_REPLY_MODES:
+            self._update_snapshot(
+                context, should_reply=True, rag_interest=round(rag_interest, 3),
+                energy=energy_val, activity=activity_val, bioclock=bioclock_val,
+            )
+            return context
+
+        session = context["session"]
+
+        if context["mode"] == "group" and not await self.engine.decide_to_reply(
+            session,
+            context["message_objs"],
+            chat_id,
+            force_reply=context["force_reply"],
+            rag_interest=rag_interest,
+        ):
+            self.history_manager.replace_session(chat_id, session)
+            logger.info(f"[Pipeline] {cfg.ROBOT_NAME.title()} 决定继续潜水")
+            context["stop"] = True
+            self._update_snapshot(
+                context, should_reply=False, rag_interest=round(rag_interest, 3),
+                energy=energy_val, activity=activity_val, bioclock=bioclock_val,
+            )
+        else:
+            self._update_snapshot(
+                context, should_reply=True, rag_interest=round(rag_interest, 3),
+                energy=energy_val, activity=activity_val, bioclock=bioclock_val,
+            )
+        return context
+
+    # ---------------------------------------------------------------
+    # 阶段六：生成回复
+    # ---------------------------------------------------------------
+
+    def _prune_skipped_round(self, chat_id: str, context) -> list:
+        """skip 收尾：把本轮工具链追加的内容抹掉，只留下用户消息。
+
+        context["session"] 是进入本轮时的会话快照，之后追加的都是本轮工具链产生的
+        （阶段文本、工具返回、工具调用期间合并的新消息）。阶段文本和工具返回全部丢弃，
+        用户发来的消息保留，避免因为模型选择沉默而丢消息。
+        """
+        snapshot = context["session"]
+        current = self.history_manager.get_session(chat_id)
+        if current[:len(snapshot)] != snapshot:
+            # 快照不是当前会话的前缀（被外部改写），保守起见只保留快照
+            return snapshot
+        kept_users = [
+            message for message in current[len(snapshot):]
+            if message.get("role") == "user"
+        ]
+        return snapshot + kept_users
+
+    def _pop_engine_sft_capture(self, chat_id: str) -> dict:
+        pop_fn = getattr(self.engine, "pop_sft_capture", None)
+        if not callable(pop_fn):
+            return {}
+        try:
+            capture = pop_fn(chat_id)
+        except Exception:
+            return {}
+        return capture if isinstance(capture, dict) else {}
+
+    def _record_sft_turn(self, context: dict, *, outcome_override: str | None = None,
+                         answer_raw: str = "", answer_text: str = ""):
+        capture = context.get("sft_capture")
+        if not isinstance(capture, dict):
+            capture = self._pop_engine_sft_capture(context["chat_id"])
+        return record_pipeline_sft_turn(
+            self.sft_logger,
+            context,
+            capture=capture,
+            image_store=self.image_store,
+            model_name=cfg.LLM_MODEL,
+            outcome_override=outcome_override,
+            answer_raw=answer_raw,
+            answer_text=answer_text,
+        )
 
     async def generate_reply(self, context):
         """调用引擎生成回复。"""
@@ -481,158 +775,169 @@ class SessionPipeline:
             debug_snapshot_id=context.get("debug_snapshot_id"),
             message_objs=context.get("message_objs", []),
         )
+        context["sft_capture"] = self._pop_engine_sft_capture(chat_id)
         logger.debug(f"[Pipeline] {cfg.ROBOT_NAME.title()} 回复生成完成")
+
+        # 模型用 skip 工具主动保持安静：本轮工具链痕迹全部丢弃，不发送也不写入 assistant 回复
+        if answer_raw == SKIP_REPLY_MARKER:
+            self.history_manager.replace_session(chat_id, self._prune_skipped_round(chat_id, context))
+            self.history_manager.append_to_log(chat_id, cfg.ROBOT_NAME.title(), "（这轮没说话）")
+            logger.info(f"[Pipeline] {cfg.ROBOT_NAME.title()} 调用 skip，本轮保持安静")
+            context["skip_reply"] = True
+            context["stop"] = True
+            self._record_sft_turn(context, outcome_override="skip", answer_raw="", answer_text="")
+            self._update_snapshot(context, should_reply=False, answer_text="", skip_reply=True)
+            return context
 
         context["answer_raw"] = answer_raw
         context["answer_text"] = answer_text
         context["voice"] = voice
         return context
 
+    # ---------------------------------------------------------------
+    # 阶段七：发送回复（委托给 OutboundReplySender）
+    # ---------------------------------------------------------------
+
+    _select_kept_memes = staticmethod(select_kept_memes)
+    _valid_message_id = staticmethod(valid_message_id)
+
+    def _record_sent_message_id(self, context: dict, mid: Any) -> str | None:
+        return record_sent_message_id(context, mid)
+
+    def _get_outbound(self) -> OutboundReplySender:
+        outbound = getattr(self, "outbound", None)
+        if outbound is None:
+            outbound = OutboundReplySender(
+                get_sender=lambda: self.sender,
+                get_yuki=lambda: getattr(self, "yuki", None),
+                get_sticker_manager=lambda: getattr(self, "sticker_manager", None),
+            )
+            self.outbound = outbound
+        return outbound
+
     async def send_reply(self, context):
         """发送文本、表情包分段或语音回复。"""
-        chat_id = context["chat_id"]
-        mode = context["mode"]
-        # 发送前再做一次标记归一化：兼容模型把 <layout>/[MEME] 括号写错的情况，
-        # 否则错格式会被当作正文发出去（布局外泄）或漏掉表情包检索。
-        answer_text = clean_visible_reply(context["answer_text"])
-        voice = context.get("voice")
+        return await self._get_outbound().send_reply(context)
 
-        # master_private 使用私聊 API 发送
-        send_mode = "private" if mode == "master_private" else mode
+    # ---------------------------------------------------------------
+    # 阶段八：收尾
+    # ---------------------------------------------------------------
 
-        if mode == "group":
-            self.yuki.consume_energy(chat_id)
+    def _record_human_timestamp(self, chat_id: str):
+        """记录真人消息时间，保留最近若干条用于估算平均间隔。"""
+        stamps = self._recent_msg_times.setdefault(chat_id, [])
+        stamps.append(time.time())
+        if len(stamps) > 16:
+            del stamps[:-16]
 
-        logger.debug(f"[Pipeline] {cfg.ROBOT_NAME.title()} 正在发送消息 (精力: {self.yuki.energy.get(chat_id, 0):.1f})")
+    def _maybe_subscribe_reply(self, context):
+        """回复发出后，若像在等人回答，就静默订阅一段时间。"""
+        answer_text = context.get("answer_text") or ""
+        if not answer_text.strip():
+            return None
+        message_objs = context.get("message_objs") or []
+        if any(m.get("is_reply_watch_event") or m.get("is_timer_event") for m in message_objs):
+            return None
+        # 只有真正发给人的模式才订阅
+        if context.get("mode") not in _REPLYABLE_MODES:
+            return None
 
-        if mode in {"desktop_pet", "browser_interaction"}:
+        callback = getattr(self.engine, "process_callback", None)
+        if callback is None:
+            return None
+
+        chat_id = str(context["chat_id"])
+
+        # 心情高涨：留出连发空隙（默认 30s），到期群里还安静才轻轻补一句。
+        # 连发护栏最多 2 条（回群第一句 + 补 1 句），这里登记的是第二句的候补。
+        high_event = self._high_spirits_event_builder(chat_id)
+        if high_event is not None:
+            window = max(1.0, float(cfg.autonomous.high_spirits_followup_window))
             try:
-                from modules.LiveYukiL2D.server import broadcast
-                await broadcast({"type": "state", "state": "speaking"})
-                await broadcast({"type": "say", "text": answer_text})
-                await broadcast({"type": "state", "state": "idle"})
+                return subscribe(
+                    chat_id, context["mode"], callback,
+                    timeout_seconds=window, min_timeout_seconds=window,
+                    event_builder=high_event,
+                )
             except Exception as exc:
-                logger.error(f"[DesktopPet] 发送到 Live2D 失败: {exc}")
-            return context
+                logger.warning(f"[Pipeline] 心情高涨订阅失败: {exc}")
 
-        # === 1. 语音直接发送 ===
-        if voice:
-            await self.sender.send(chat_id, voice, mode=send_mode)
-            logger.info(f"[Pipeline] 发送语音完成")
-            return context
+        # 破冰和注入事件不订阅，避免自己套自己
+        if context.get("ice_break"):
+            return None
 
-        # deepseek 等模型有时会返回空字符，拦截并发送占位提示，避免静默无回复
-        if not answer_text or not answer_text.strip():
-            logger.warning(f"[Pipeline] {cfg.ROBOT_NAME.title()} 回复内容为空，拦截并发送占位提示")
-            await self.sender.send(chat_id, "Yuki回复了空字符", mode=send_mode)
-            return context
+        # 高涨期连发额度已用完：不再登记「等待回音」追击，避免回群后刷屏
+        if self._high_spirits_guard_active(chat_id):
+            logger.debug(f"[Pipeline] {chat_id} 心情高涨连发额度已用完，不再追加追击")
+            return None
 
-        # === 2. 流式发送文本与表情包 ===
-        # 按 [MEME:xxx] 切分，() 保留分隔符，结果类似于 ['文本1', '[MEME:关键词]', '文本2']
-        parts = re.split(r'(\[MEME:.*?\])', answer_text)
-
-        # 提前引入截屏缓冲模块，避免循环内重复导入
+        energy = float(getattr(self.yuki, "energy", {}).get(chat_id, 0.0))
+        activity = float(getattr(self.yuki, "group_activity", {}).get(chat_id, 0.0))
         try:
-            from modules.shot_memory import shot_live_buffer
-        except ImportError:
-            shot_live_buffer = None
+            bioclock = YukiState.get_smooth_time_weight()
+        except Exception:
+            bioclock = 1.0
 
-        # 收集所有表情包位置，用于随机丢弃逻辑
-        meme_indices = [i for i, part in enumerate(parts) if re.fullmatch(r'\[MEME:(.+?)\]', part.strip(), re.DOTALL)]
+        return auto_subscribe(
+            chat_id,
+            context["mode"],
+            callback,
+            answer_text,
+            energy_ratio=energy / max(1.0, float(cfg.MAX_ENERGY)),
+            bioclock_ratio=(bioclock - 0.2) / 1.3,
+            activity_ratio=min(activity / 5.0, 1.0),
+            recent_times=list(self._recent_msg_times.get(chat_id, [])),
+        )
 
-        # 保留最后一个表情包，其余按 60% 概率随机丢弃
-        keep_set = set()
-        if meme_indices:
-            keep_set.add(meme_indices[-1])  # 最后一个必保留
-            for idx in meme_indices[:-1]:
-                if random.random() >= 0.6:
-                    keep_set.add(idx)
+    def _high_spirits_burst_left(self, chat_id: str) -> int | None:
+        return high_spirits_burst_left(self.yuki, chat_id)
 
-        for part_idx, part in enumerate(parts):
-            part = part.strip()
-            if not part:
-                continue
+    def _high_spirits_guard_active(self, chat_id: str) -> bool:
+        return high_spirits_guard_active(self.yuki, chat_id)
 
-            # 检查当前片段是否为表情包
-            meme_match = re.fullmatch(r'\[MEME:(.+?)\]', part, re.DOTALL)
+    def _high_spirits_can_followup(self, chat_id: str) -> bool:
+        return high_spirits_can_followup(self.yuki, chat_id)
 
-            if meme_match:
-                # 如果当前表情包不在保留集合中，则丢弃
-                if part_idx not in keep_set:
-                    logger.debug(f"[Pipeline] 表情包被随机丢弃: {part}")
-                    await asyncio.sleep(3.0)
-                    continue
-
-                # -------- 遇到表情包：现场检索 -> 发送 -> 记录截屏 --------
-                if getattr(self, 'sticker_manager', None):
-                    search_query = meme_match.group(1).strip()
-
-                    # 现场检索，此处的网络/计算耗时天然充当了防风控的延迟
-                    best_meme_data = await self.sticker_manager.get_suitable_sticker(search_query, chat_id)
-
-                    if best_meme_data:
-                        image_path = os.path.abspath(normalize_stored_path(best_meme_data['image_ref']))
-                        self.yuki.last_sent_meme[chat_id] = best_meme_data['id']
-
-                        # 发送 CQ 码
-                        cq_code = f"[CQ:image,file=file:///{image_path},sub_type=1]"
-                        await self.sender.send(chat_id, cq_code, mode=send_mode)
-
-                        # 存入截屏缓冲
-                        if shot_live_buffer:
-                            try:
-                                shot_live_buffer.append(
-                                    chat_id,
-                                    name=cfg.ROBOT_NAME.title(),
-                                    raw_text="[表情包]",
-                                    content="[表情包]",
-                                    segments=[{"type": "image", "data": {"file": image_path}}],
-                                    user_id=cfg.SELF_QQ,
-                                    is_bot=True,
-                                )
-                            except Exception as exc:
-                                logger.debug(f"[ShotMemory] 记录表情包到截屏缓冲失败: {exc}")
-
-                        # 因为检索已经耗时，这里的强制睡眠可以大幅缩短
-                        await asyncio.sleep(2.0)
-            else:
-                # -------- 遇到纯文本：直接发送 -> 记录截屏 --------
-                await self.sender.send(chat_id, part, mode=send_mode)
-
-                if shot_live_buffer:
-                    try:
-                        bot_name = cfg.ROBOT_NAME.title()
-                        shot_live_buffer.append(
-                            chat_id,
-                            name=bot_name,
-                            raw_text=part,
-                            # 保持与接收消息相同的 content 格式习惯，方便后续统一读取
-                            content=f'【"{bot_name}"】说: {part}',
-                            # 严格遵守 Napcat 文本分段格式
-                            segments=[{'type': 'text', 'data': {'text': part}}],
-                            user_id=cfg.SELF_QQ,
-                            is_bot=True,
-                            # 机器人的发送没有真实 message_id，可以留空或填入自定义的标识
-                            message_id=None
-                        )
-                    except Exception as exc:
-                        logger.debug(f"[ShotMemory] 记录文本到截屏缓冲失败: {exc}")
-
-                # 文本发送极快，给一个极短的睡眠防止被平台判定为刷屏
-                await asyncio.sleep(0.5)
-
-        logger.info(f"[Pipeline] 发送完成，内容: {answer_text[:80]}")
-        return context
+    def _high_spirits_event_builder(self, chat_id: str):
+        return build_high_spirits_event_builder(
+            self.yuki, chat_id, cfg.autonomous.high_spirits_followup_window
+        )
 
     async def finalize_conversation(self, context):
         """保存回复上下文，并在历史过长时触发总结。"""
         chat_id = context["chat_id"]
         answer_text = context["answer_text"]
 
+        # 连发护栏记账：这条回复已经发出（心情高涨期内消耗一次连发额度）
+        try:
+            note_send = getattr(self.yuki, "note_high_spirits_send", None)
+            if callable(note_send):
+                note_send(chat_id)
+        except Exception as exc:
+            logger.debug(f"[Pipeline] 心情高涨连发额度记账失败: {exc}")
+
+        # 额度用尽就把还在倒计时的被动追击一并撤掉，确保回群后最多只留下 2 条
+        if self._high_spirits_guard_active(chat_id):
+            try:
+                resolve(chat_id, "high_spirits_burst_used")
+            except Exception:
+                pass
+
+        # 她刚才那句话像在等人回答，就静默等她一会儿
+        try:
+            self._maybe_subscribe_reply(context)
+        except Exception as exc:
+            logger.warning(f"[Pipeline] 自动订阅判定失败 {chat_id}: {exc}")
+
         logger.debug(f"[Pipeline] {cfg.ROBOT_NAME.title()} 正在保存上下文")
         self.history_manager.append_to_log(chat_id, cfg.ROBOT_NAME.title(), answer_text)
         session = self.history_manager.append_session_message(
             chat_id, "assistant", context["answer_raw"], time=context["current_time_str"]
+        )
+        self._record_sft_turn(
+            context,
+            answer_raw=context.get("answer_raw", ""),
+            answer_text=answer_text,
         )
         self._update_snapshot(context, answer_text=answer_text, message_count=len(session))
         logger.debug("[Pipeline] 上下文保存完成")
@@ -647,25 +952,52 @@ class SessionPipeline:
         if self.image_store:
             self.image_store.tick()
 
-        if len(session) > cfg.DIARY_MAX_LENGTH:
+        # 只按聊天条数判断是否该写日记：工具调用与工具输出不算对话轮次；
+        # 聚焦模式期间暂停超长日记总结，防止半途总结工作过程并截断聚焦上下文。
+        writing_diary = getattr(self.yuki, "writing_diary", None)
+        already_writing = isinstance(writing_diary, set) and str(chat_id) in writing_diary
+        if (
+            not already_writing
+            and not focus_manager.is_focused(chat_id)
+            and dialogue_length(session) > cfg.DIARY_MAX_LENGTH
+        ):
             history_snapshot = session.copy()
-            self.history_manager.replace_session(chat_id, [session[0]])
-
-            asyncio.create_task(self._background_summarize(chat_id, history_snapshot))
+            spawn_background_task(
+                self._background_summarize(chat_id, history_snapshot),
+                name=f"bg_summarize:{chat_id}",
+            )
 
         # 破冰模式：递增失败计数
         if context.get("ice_break"):
             async with self.yuki.lock:
-                self.yuki.ice_break_fail_count[chat_id] = self.yuki.ice_break_fail_count.get(chat_id, 0) + 1
+                self.yuki.ice_break_fail_count[chat_id] = (
+                    self.yuki.ice_break_fail_count.get(chat_id, 0) + 1
+                )
             logger.info(f"[Pipeline] {chat_id} 破冰计数递增至 {self.yuki.ice_break_fail_count[chat_id]}")
 
         return context
 
     async def _background_summarize(self, chat_id, history_snapshot):
-        """后台处理摘要，不阻塞主流程。"""
+        """后台处理摘要，不阻塞主流程；总结期间新增的消息自动追加回尾部，防止并发覆盖。"""
+        from core.engine.engine_diary import merge_summarized_session
+
+        cid = str(chat_id)
+        writing_diary = getattr(self.yuki, "writing_diary", None)
+        if isinstance(writing_diary, set):
+            writing_diary.add(cid)
         try:
             summarized_list = await self.engine.do_summarize(chat_id, history_snapshot)
-            self.history_manager.replace_session(chat_id, summarized_list)
-            logger.info(f"[Pipeline] [{chat_id}] 日记写入完成，历史已同步")
+            current = (
+                self.history_manager.get_session(chat_id)
+                if hasattr(self.history_manager, "get_session")
+                else None
+            )
+            merged = merge_summarized_session(history_snapshot, summarized_list, current)
+            if merged is not None:
+                self.history_manager.replace_session(chat_id, merged)
+                logger.info(f"[Pipeline] [{chat_id}] 日记写入完成，历史已同步")
         except Exception as e:
             logger.error(f"[Pipeline] [{chat_id}] 后台摘要失败: {e}")
+        finally:
+            if isinstance(writing_diary, set):
+                writing_diary.discard(cid)

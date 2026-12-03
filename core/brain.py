@@ -2,13 +2,12 @@
 import asyncio
 import datetime
 import math
+import time
 from collections import defaultdict
-from concurrent.futures.thread import ThreadPoolExecutor
 
 from config import cfg
-from core.modes import ModeManager
+from core.maid.maid_runtime import MaidRuntime
 from core.prompts import (
-    get_yuki_setting_browser_interaction,
     get_yuki_setting_group,
     get_yuki_setting_master_private,
     get_yuki_setting_private,
@@ -75,11 +74,6 @@ class UserMapping:
         if not self._map[cid]:
             del self._map[cid]
 
-    def get_all(self, chat_id: str) -> dict:
-        """获取指定群聊的所有映射（用于调试）。"""
-        cid = str(chat_id)
-        return {name: info["user_id"] for name, info in self._map.get(cid, {}).items()}
-
 
 class YukiState:
     def __init__(self):
@@ -87,7 +81,6 @@ class YukiState:
         self.energy = {}  # {chat_id: current_energy}
         self.last_update = {}
         self.message_buffer = defaultdict(list)
-        self.buffer_tasks = {}    # chat_id: task
         self.last_message_time = {} # chat_id: timestamp
         self.writing_diary = set()  # chat_id
         self.desire_to_start_topic = {} # chat_id
@@ -97,21 +90,94 @@ class YukiState:
         self.last_sent_meme = {}  # {chat_id: doc_id}
         # 在 __init__ 里添加
         self.maid_task_queue = asyncio.Queue()
+        # 小女仆任务运行时登记表：会话内编号、并行执行、叫停都走它（唯一事实源）
+        self.maid_runtime = MaidRuntime()
         self.maid_current_tasks = {}  # chat_id -> 当前任务描述（让Yuki知道她在干什么）
-        self.maid_executor = ThreadPoolExecutor(max_workers=2)  # 并行执行小女仆
 
         # --- 新增：用户昵称到QQ号的映射 ---
         self.user_mapping = UserMapping(ttl_rounds=10)
-
-        # --- 新增：全局模式管理 ---
-        self.mode_manager = ModeManager()
 
         # --- 新增：活跃度感知 ---
         # chat_id: float (0.0 ~ 10.0, 10 代表极度刷屏)
 
         self.group_activity = {}
-        # # 记录每个群上一次"升温"的时间，用于计算自然冷却
-        # self.last_activity_update = {}
+
+        # --- 新增：自主轮回群后的「心情高涨」社交反哺状态（按 chat_id 记账）---
+        self.high_spirits_until = {}          # chat_id -> 截止时间戳
+        self.high_spirits_remaining_turns = {}  # chat_id -> 剩余主动补发配额
+        # 连发护栏：回群后最多连发「1 + high_spirits_turns」条，两条之间要留出空隙，
+        # 避免独处结束后一口气刷屏（真主接话会把连发链重置）。
+        self.high_spirits_burst_limit = {}    # chat_id -> 本轮连发上限（含回群第一句）
+        self.high_spirits_burst_left = {}     # chat_id -> 本轮还能连发几条
+        self.high_spirits_last_send_at = {}   # chat_id -> 上一条发出时间
+
+    def mark_high_spirits(self, chat_id, turns=None, minutes=None):
+        """自主轮结束回到群聊：拉高回复欲望，并给一小段「最多 2 连发」的分享窗口。"""
+        cid = str(chat_id)
+        turns = max(
+            0,
+            int(turns if turns is not None else getattr(cfg.autonomous, "high_spirits_turns", 1) or 1),
+        )
+        minutes = float(
+            minutes if minutes is not None else getattr(cfg.autonomous, "high_spirits_minutes", 25) or 25
+        )
+        burst_limit = turns + 1  # 回群第一句也算一次连发
+        self.high_spirits_until[cid] = time.time() + max(0.0, minutes) * 60
+        self.high_spirits_remaining_turns[cid] = turns
+        self.high_spirits_burst_limit[cid] = burst_limit
+        self.high_spirits_burst_left[cid] = burst_limit
+        self.high_spirits_last_send_at[cid] = 0.0
+        logger.info(
+            f"[Brain] {cid} 进入心情高涨：最多连发 {burst_limit} 条，持续 {minutes:.0f} 分钟"
+        )
+
+    def high_spirits_active(self, chat_id) -> bool:
+        cid = str(chat_id)
+        until = float(self.high_spirits_until.get(cid, 0.0) or 0.0)
+        return bool(until) and time.time() < until
+
+    def high_spirits_turns_left(self, chat_id) -> int:
+        if not self.high_spirits_active(chat_id):
+            return 0
+        return max(0, int(self.high_spirits_remaining_turns.get(str(chat_id), 0) or 0))
+
+    def consume_high_spirits_turn(self, chat_id) -> int:
+        cid = str(chat_id)
+        left = max(0, self.high_spirits_turns_left(cid) - 1)
+        self.high_spirits_remaining_turns[cid] = left
+        # 配额用完只代表不再额外补发，心情高涨本身仍按 high_spirits_minutes 持续
+        return left
+
+    # ------------------------------------------------------------ 连发护栏
+    def high_spirits_burst_remaining(self, chat_id) -> int:
+        """高涨期内本轮还能连发几条（不在高涨期返回 0）。"""
+        if not self.high_spirits_active(chat_id):
+            return 0
+        return max(0, int(self.high_spirits_burst_left.get(str(chat_id), 0) or 0))
+
+    def note_high_spirits_send(self, chat_id) -> int:
+        """回复真正发出后记账：消耗一条连发额度并记录发送时刻。"""
+        cid = str(chat_id)
+        if not self.high_spirits_active(chat_id):
+            return 0
+        left = max(0, self.high_spirits_burst_remaining(cid) - 1)
+        self.high_spirits_burst_left[cid] = left
+        self.high_spirits_last_send_at[cid] = time.time()
+        return left
+
+    def reset_high_spirits_burst(self, chat_id) -> None:
+        """真人接话：连发链被打断，回群连发额度回满（只在高涨期内生效）。"""
+        cid = str(chat_id)
+        if not self.high_spirits_active(chat_id):
+            return
+        limit = int(self.high_spirits_burst_limit.get(cid, 0) or 0)
+        if limit:
+            self.high_spirits_burst_left[cid] = limit
+
+    def high_spirits_gap_elapsed(self, chat_id, seconds) -> bool:
+        """距离上一条发出是否已经够得上「连发空隙」。"""
+        last = float(self.high_spirits_last_send_at.get(str(chat_id), 0.0) or 0.0)
+        return last <= 0 or (time.time() - last) >= max(0.0, float(seconds))
 
     async def boost_activity(self, chat_id, sensitivity = cfg.SENSITIVITY) -> None:
         """
@@ -154,8 +220,6 @@ class YukiState:
     def get_setting(mode):
         if mode == "master_private":
             return get_yuki_setting_master_private()
-        if mode == "browser_interaction":
-            return get_yuki_setting_browser_interaction()
         return get_yuki_setting_private() if mode == "private" else get_yuki_setting_group()
 
     def update_energy(self, chat_id):
@@ -214,43 +278,8 @@ class YukiState:
         msgs = self.message_buffer.get(chat_id) or self.message_buffer.get(cid, [])
         self.message_buffer[chat_id] = []
         self.message_buffer[cid] = self.message_buffer[chat_id]
-        # 清理已完成的 buffer_tasks，防止内存泄漏
-        # 注意：只清理已完成的任务，避免在任务执行期间删除导致竞态条件
-        task = self.buffer_tasks.get(chat_id) or self.buffer_tasks.get(cid)
-        if task and task.done():
-            self.buffer_tasks.pop(chat_id, None)
-            self.buffer_tasks.pop(cid, None)
         return msgs
 
-    # @staticmethod
-    # def get_smooth_time_weight() -> float:
-    #     """
-    #     使用余弦平滑算法计算生物钟权重
-    #     实现从深夜到饭点的无缝平滑过渡
-    #     """
-    #     # 获取当前时间（带分钟，保证秒级平滑）
-    #     now = datetime.datetime.now()
-    #     t = now.hour + now.minute / 60.0
-    #
-    #     # --- 构造双峰生物钟模型 ---
-    #     # 基础权重 0.8 (白天平稳期)
-    #     base = 0.8
-    #
-    #     # 模拟深夜 (3:00 为最冷清点)
-    #     # 使用 cos( (t-3)*pi/12 )，在3点时为 1，在15点时为 -1
-    #     night_factor = math.cos((t - 3) * math.pi / 12)
-    #
-    #     # 模拟饭点 (12:00 和 19:00 为高峰)
-    #     # 使用周期更短的波来模拟两个进食高峰
-    #     lunch_peak = math.exp(-((t - 12.5) ** 2 / 4)) * 0.5  # 12:30 附近
-    #     dinner_peak = math.exp(-((t - 19.5) ** 2 / 4)) * 0.5  # 19:30 附近
-    #
-    #     # 融合权重
-    #     # 夜间 night_factor 大，我们减去它；饭点峰值我们加上它
-    #     weight = base - (night_factor * 0.5) + lunch_peak + dinner_peak
-    #
-    #     # 最终映射到 [0.2, 1.5] 之间
-    #     return max(0.2, min(weight, 1.5))
     @staticmethod
     def _calculate_smooth_time_weight(t) -> float:
         """按给定小时计算生物钟权重。"""
@@ -288,6 +317,3 @@ class YukiState:
         t = now.hour + now.minute / 60.0
         return YukiState._calculate_smooth_time_weight(t)
 
-    @staticmethod
-    def get_smooth_time_weight_test(t) -> float:
-        return YukiState._calculate_smooth_time_weight(t)

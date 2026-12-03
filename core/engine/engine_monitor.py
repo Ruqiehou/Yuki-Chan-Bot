@@ -5,6 +5,8 @@ import time
 from typing import Callable
 
 from config import cfg
+from core.focus import focus_manager
+from core.history_filter import dialogue_length
 from utils.logger import get_logger
 
 logger = get_logger("engine")
@@ -13,12 +15,30 @@ logger = get_logger("engine")
 class EngineMonitorService:
     """负责引擎后台巡检任务。"""
 
-    def __init__(self, yuki, history, diary_service, get_napcat_online: Callable[[], bool], get_process_callback):
+    def __init__(self, yuki, history, diary_service, get_napcat_online: Callable[[], bool],
+                 get_process_callback, get_autonomous: Callable[[], object] | None = None,
+                 get_group_active_state: Callable[[], dict | None] | None = None):
         self.yuki = yuki
         self.history = history
         self.diary_service = diary_service
         self.get_napcat_online = get_napcat_online
         self.get_process_callback = get_process_callback
+        self.get_autonomous = get_autonomous or (lambda: None)
+        self.get_group_active_state = get_group_active_state or (lambda: None)
+
+    def _is_group_sleeping(self, cid: str) -> bool:
+        state = self.get_group_active_state()
+        return isinstance(state, dict) and state.get(str(cid)) is False
+
+    def _autonomous_busy(self) -> bool:
+        """非聊天模式进行中：冻结期不写日记、不触发破冰。"""
+        coordinator = self.get_autonomous()
+        if coordinator is None:
+            return False
+        try:
+            return bool(coordinator.is_running())
+        except Exception:
+            return False
 
     async def idle_diary_checker(self):
         """后台任务，每30秒检查一次空闲群聊。"""
@@ -28,26 +48,42 @@ class EngineMonitorService:
                 continue
             now = time.time()
             logger.debug("[Engine] 后台空闲检查开始")
-            history_dict = self.history.load()
+            if self._autonomous_busy():
+                logger.debug("[Engine] 自主轮进行中，跳过日记巡检")
+                continue
+            # 冷场自动触发自主轮（白名单 + 精力/深夜/冷却/日配额判定都在 coordinator 内）
+            coordinator = self.get_autonomous()
+            if coordinator is not None:
+                try:
+                    await coordinator.auto_trigger_check()
+                except Exception as exc:
+                    logger.warning(f"[Engine] 自主轮自动触发检查失败: {exc}")
             for cid, last_msg in list(self.yuki.last_message_time.items()):
                 if cid in self.yuki.writing_diary:
+                    continue
+                if focus_manager.is_focused(cid):
                     continue
 
                 idle_seconds = now - last_msg
                 if idle_seconds < cfg.DIARY_IDLE_SECONDS:
                     continue
 
-                if cid not in history_dict:
+                session = (
+                    self.history.get_session(cid)
+                    if hasattr(self.history, "get_session")
+                    else (self.history.load().get(cid) or [])
+                )
+                if not session:
                     continue
-                non_system_msgs = [msg for msg in history_dict[cid] if msg["role"] != "system"]
-                non_system_count = len(non_system_msgs)
-                if non_system_count < cfg.DIARY_MIN_TURNS:
+                # 轮数只算聊天，工具调用与工具输出不算（否则连着用几次工具就触发日记）
+                dialogue_count = dialogue_length(session)
+                if dialogue_count < cfg.DIARY_MIN_TURNS:
                     continue
 
-                logger.info(f"[Engine] 群 {cid} 空闲 {idle_seconds:.0f}s，轮数 {non_system_count}，触发日记")
+                logger.info(f"[Engine] 群 {cid} 空闲 {idle_seconds:.0f}s，聊天轮数 {dialogue_count}，触发日记")
                 self.yuki.writing_diary.add(cid)
                 try:
-                    await self.diary_service.summarize_idle_session(cid, history_dict[cid])
+                    await self.diary_service.summarize_idle_session(cid, session)
                 finally:
                     self.yuki.writing_diary.discard(cid)
 
@@ -57,12 +93,17 @@ class EngineMonitorService:
             await asyncio.sleep(random.randint(600, 1800))
             if not self.get_napcat_online():
                 continue
+            if self._autonomous_busy():
+                logger.debug("[Engine] 自主轮进行中，跳过破冰巡检")
+                continue
             target_list = [str(gid) for gid in cfg.TARGET_GROUPS]
             logger.debug(f"[Engine] 已加载 {len(target_list)} 个目标群组")
             pending_ice_break = []
 
             async with self.yuki.lock:
                 for cid in target_list:
+                    if self._is_group_sleeping(cid):
+                        continue
                     self.yuki.update_energy(chat_id=cid)
                     self.yuki.update_desire_to_reply(cid)
                     activity = self.yuki.group_activity.get(cid, 0.0)
